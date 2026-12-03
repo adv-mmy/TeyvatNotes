@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import pg from "pg";
@@ -16,6 +17,7 @@ import { OllamaEmbedder } from "../../src/adapters/ollama/embedder.js";
 import { createResponsesRuntime } from "../../src/adapters/pi/runtime.js";
 import { PostgreSqlGuideRepository } from "../../src/adapters/postgres/guide-repository.js";
 import { migrate } from "../../src/adapters/postgres/migrate.js";
+import { RedisContextCache } from "../../src/adapters/redis/context-cache.js";
 import { BwikiSource, bwikiApi } from "../../src/adapters/web/bwiki-source.js";
 import { parseWebGuide } from "../../src/adapters/web/metadata-parser.js";
 import { createGuideTools } from "../../src/application/guide-tools.js";
@@ -41,6 +43,7 @@ import {
 	readGuideStorageConfig,
 } from "../../src/bootstrap/config.js";
 import { startCli } from "../../src/bootstrap/main.js";
+import type { FrozenQueryScope } from "../../src/domain/query-scope.js";
 
 const terminology = [
 	{ category: "character", name: "钟离", aliases: ["岩王帝君"] },
@@ -894,6 +897,9 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		let requests = 0;
 		let scripted: ((request: number, result: unknown) => object) | undefined;
 		let scriptError: unknown;
+		let observeScope: ((scope: FrozenQueryScope) => void) | undefined;
+		let modelToolNames: string[] = [];
+		let modelToolResult: unknown;
 		let sourcePolicyForCli: string | undefined;
 		let mockBwiki: typeof fetch | undefined;
 		const respond = (item: object, request: number) =>
@@ -939,9 +945,12 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 				assert.equal(payload.max_output_tokens, 8192);
 				assert.deepEqual(payload.reasoning, { effort: "none" });
 				assert.equal(payload.previous_response_id, undefined);
+				modelToolNames = payload.tools
+					.map((tool: { name: string }) => tool.name)
+					.sort();
 				assert.deepEqual(
-					payload.tools.map((tool: { name: string }) => tool.name).sort(),
-					["read_guide", "search_guides", "search_web_guides"],
+					modelToolNames.filter((name) => name !== "search_web_guides"),
+					["read_guide", "search_guides"],
 				);
 				const last = payload.input.findLast(
 					(item: { type: string }) => item.type === "function_call_output",
@@ -953,9 +962,31 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 								: last.output[0].text,
 						)
 					: undefined;
+				modelToolResult = content;
 				if (requests > 1) assert.equal(last.call_id, `call_${requests - 1}`);
 				if (scripted) {
 					try {
+						if (observeScope) {
+							const prefix = "会话中已确认的条件（数据）：";
+							const facts = payload.input
+								.flatMap(
+									(entry: {
+										role?: string;
+										content?: string | { text?: string }[];
+									}) =>
+										entry.role !== "user"
+											? []
+											: typeof entry.content === "string"
+												? [entry.content]
+												: (entry.content ?? []).map((part) => part.text),
+								)
+								.find(
+									(text: unknown) =>
+										typeof text === "string" && text.startsWith(prefix),
+								);
+							assert.ok(facts);
+							observeScope(JSON.parse(facts.slice(prefix.length)).queryScope);
+						}
 						return respond(scripted(requests, content), requests);
 					} catch (error) {
 						scriptError = error;
@@ -965,7 +996,8 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 				const tool =
 					!content || content.status === "indexed"
 						? "search_guides"
-						: content.status === "miss" && content.reason !== "recheck_miss"
+						: content.status === "miss" &&
+								content.nextTool === "search_web_guides"
 							? "search_web_guides"
 							: content.status === "hit"
 								? "read_guide"
@@ -1030,6 +1062,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 			toolLimit = 8,
 			modelLimit = 6,
 			currentVersion = "",
+			settings: NodeJS.ProcessEnv = {},
 		) => {
 			requests = 0;
 			scriptError = undefined;
@@ -1066,6 +1099,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 						TEYVAT_TOOL_CALLS: String(toolLimit),
 						TEYVAT_MODEL_CALLS: String(modelLimit),
 						TEYVAT_CURRENT_GAME_VERSION: currentVersion,
+						...settings,
 					},
 					supplement
 						? async (context) => ({
@@ -1112,6 +1146,42 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		assert.match(transcript, /参考配队：钟离＋班尼特＋香菱＋行秋/u);
 		assert.match(transcript, /原文：https:\/\/example\.invalid\//u);
 		assert.equal(requests, 3);
+		await t.test(
+			"无可用许可时不开放补查，三次模型额度内正常结束本地未命中",
+			async () => {
+				const file = join(temp, "unsupported_policy.json");
+				try {
+					for (const policy of [
+						undefined,
+						[] as unknown[],
+						[{ ...permit, api: `${permit.origin}/wiki/api.php` }],
+					]) {
+						if (policy)
+							await writeFile(file, JSON.stringify(policy), { mode: 0o600 });
+						sourcePolicyForCli = policy ? file : undefined;
+						const output = await runQuestion("991.1", undefined, 8, 3);
+						assert.match(
+							output,
+							/资料不足：没有取得适用且可引用的完整攻略证据/u,
+						);
+						assert.doesNotMatch(output, /BUDGET_EXHAUSTED/u);
+						assert.deepEqual(modelToolNames, ["read_guide", "search_guides"]);
+						assert.deepEqual(modelToolResult, { status: "miss" });
+						assert.equal(requests, 2);
+					}
+					await writeFile(file, "{", { mode: 0o600 });
+					sourcePolicyForCli = file;
+					assert.match(await runQuestion("991.1"), /WEB_SOURCE_UNAVAILABLE：/u);
+					assert.equal(requests, 1);
+					assert.match(
+						await runQuestion(filter.gameVersion),
+						/原文：https:\/\/example\.invalid\//u,
+					);
+				} finally {
+					sourcePolicyForCli = undefined;
+				}
+			},
+		);
 		const gearDoc = prepareGuide(
 			JSON.stringify({
 				...fixture,
@@ -1672,6 +1742,129 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 			assert.ok(id, transcript);
 			return id;
 		};
+		await t.test(
+			"AT-07 · 正式配队 CLI 重开同一会话：替换追问在缓存命中、过期及断线时均重新查库并引用替代阵容",
+			{
+				skip: process.env.TEYVAT_V3_TEST_ISOLATED !== "1",
+			},
+			async (sub) => {
+				const gameVersion = await unusedVersion(80);
+				const guide = {
+					title: "隔离替换配队",
+					sourceUrl: `https://example.invalid/alt/${randomUUID()}`,
+					body: "## 配队\n阵容为钟离、班尼特、香菱、行秋。缺少班尼特时可换为菲谢尔。",
+				};
+				const doc = {
+					...guide,
+					versionId: await importFor(gameVersion, guide),
+				};
+				const seen = new Set<string>();
+				const scopes = new Set<string>();
+				const paths: string[] = [];
+				const read = RedisContextCache.prototype.read;
+				sub.mock.method(
+					RedisContextCache.prototype,
+					"read",
+					async function (
+						this: RedisContextCache,
+						...args: Parameters<typeof read>
+					) {
+						const result = await read.apply(this, args);
+						paths.push(result.kind);
+						return result;
+					},
+				);
+				const original = join(temp, "v3-baseline");
+				const run = async (
+					id: string | undefined,
+					prompt: string,
+					excluded: boolean,
+					directory = original,
+					offline = false,
+				) => {
+					let scopeId: string | undefined;
+					observeScope = (s) => {
+						assert.equal(s.entityId, "钟离");
+						assert.deepEqual(s.versionScope, {
+							kind: "exact",
+							version: gameVersion,
+						});
+						assert.equal(s.teamMode, "general");
+						assert.equal(
+							s.playerConstraints.excludedCharacters?.includes("班尼特") ??
+								false,
+							excluded,
+						);
+						if (!scopeId) {
+							assert.ok(!scopes.has(s.scopeId));
+							scopes.add(s.scopeId);
+							scopeId = s.scopeId;
+						}
+						assert.equal(s.scopeId, scopeId);
+					};
+					scripted = forGuides([doc], (reads) => {
+						const id = reads[0]?.evidenceId;
+						assert.ok(id && !seen.has(id));
+						seen.add(id);
+						return recommendations(
+							reads,
+							sampleTeam.map((slot) =>
+								excluded && slot.characterId === "班尼特"
+									? { ...slot, characterId: "菲谢尔" }
+									: slot,
+							),
+						);
+					});
+					const output = await playCli(
+						[
+							[/命令：/u, id ? `/open ${id}` : "/new"],
+							[/已打开会话|已创建会话/u, prompt],
+							[/原文：|需要补充条件：|[A-Z_]{4,}：|资料不足：/u, "/exit"],
+						],
+						undefined,
+						8,
+						6,
+						"",
+						{
+							TEYVAT_SESSION_DIR: directory,
+							TEYVAT_REDIS_TTL_SECONDS: "2",
+							...(offline ? { TEYVAT_REDIS_URL: "redis://127.0.0.1:1" } : {}),
+						},
+					);
+					assert.equal(requests, 3, output);
+					assert.ok(output.includes(guide.sourceUrl));
+					assert.match(
+						output,
+						excluded
+							? /参考配队：钟离＋菲谢尔＋香菱＋行秋/u
+							: /参考配队：钟离＋班尼特＋香菱＋行秋/u,
+					);
+					return output;
+				};
+				try {
+					const id = sessionFrom(
+						await run(undefined, `钟离 ${gameVersion} 通用配队`, false),
+					);
+					await run(id, "我没有班尼特，那换谁？", true);
+					assert.equal(paths.at(-1), "miss", "新增库存不能复用旧键");
+					for (const route of ["hit", "expired", "unavailable"] as const) {
+						const dir = join(temp, `replay-${route}`);
+						await cp(original, dir, {
+							recursive: true,
+							errorOnExist: true,
+							force: false,
+						});
+						if (route === "expired") await delay(2100);
+						await run(id, "那换谁？", true, dir, route === "unavailable");
+						assert.equal(paths.at(-1), route === "expired" ? "miss" : route);
+					}
+					assert.equal(seen.size, 5);
+				} finally {
+					scripted = undefined;
+					observeScope = undefined;
+				}
+			},
+		);
 		await t.test(
 			"V2-P05 · 同一正式入口完成补查、重检引用及历史复用",
 			async () => {

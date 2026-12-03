@@ -43,21 +43,43 @@ export type ToolResult =
 			readonly code: ToolRejection | "TOOL_FAILED" | "TOOL_TIMEOUT";
 	  };
 
+export interface HistoryExchange {
+	readonly prompt: string;
+	readonly answer: string;
+}
+
+export interface HistoryCompaction {
+	readonly recent: readonly HistoryExchange[];
+	readonly uncovered: readonly HistoryExchange[];
+	readonly previousSummary?: string;
+	readonly record: (text: string) => void;
+}
+
 export interface AgentRunInput {
 	readonly prompt: string;
 	readonly answerInstructions?: string;
 	readonly tools: readonly ToolDefinition[];
 	readonly turnId?: string;
-	readonly priorTurns?: readonly {
-		readonly prompt: string;
-		readonly answer: string;
-	}[];
+	readonly priorTurns?: readonly HistoryExchange[];
+	readonly compaction?: HistoryCompaction;
 	readonly conditions?: JsonObject;
+	readonly trimContext?: {
+		history(
+			turns: NonNullable<AgentRunInput["priorTurns"]>,
+		): NonNullable<AgentRunInput["priorTurns"]>;
+		toolResult(name: string, result: JsonValue): JsonValue;
+	};
 }
 
 export interface ModelRequestDraft {
 	/** 本次发送候选的完整序列化会话上下文；仅供应用检查，不记日志。 */
 	readonly serializedContext: string;
+	/** 仅在原始请求超窗口时构建，序列化的是实际候选载荷。 */
+	readonly trimmedContext?: () => string | undefined;
+	/** 摘要占一次模型额度，并为接下来的答复保留最小输入与输出额度。 */
+	readonly compaction?: {
+		readonly minimumAnswerContext: string;
+	};
 	readonly signal: AbortSignal;
 }
 
@@ -67,6 +89,7 @@ export type PreparedModelRequest =
 			readonly allowed: true;
 			readonly deadline?: AbortSignal;
 			readonly maxOutputTokens?: number;
+			readonly contextVariant?: "trimmed";
 	  }
 	| { readonly allowed: false; readonly code: ModelGateError };
 

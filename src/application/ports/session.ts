@@ -1,4 +1,8 @@
-import type { ScopeDraft, ScopeField } from "../../domain/query-scope.js";
+import type {
+	ScopeDraft,
+	ScopeField,
+	TeamTopic,
+} from "../../domain/query-scope.js";
 import type { JsonObject } from "./agent.js";
 
 export interface CitationSnapshot {
@@ -36,6 +40,21 @@ export interface CommittedTurn {
 	readonly turnId: string;
 	readonly prompt: string;
 	readonly outcome: TurnOutcome;
+	readonly context?: CommittedContext;
+}
+
+export interface SessionSummary {
+	readonly throughTurnId: string;
+	readonly sourceKey: string;
+	readonly text: string;
+}
+
+export const maxSessionSummaryBytes = 4_096;
+
+export interface CommittedContext {
+	readonly topic?: TeamTopic;
+	readonly scopeKey?: string;
+	readonly summary?: SessionSummary;
 }
 
 export interface SessionHistory {
@@ -66,6 +85,7 @@ export interface VerifiedTurn {
 	readonly turnId: string;
 	readonly outcome: TurnOutcome;
 	readonly clarification?: PendingClarification | null;
+	readonly context?: CommittedContext;
 }
 
 export interface WritableSession {

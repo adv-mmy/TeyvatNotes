@@ -10,14 +10,15 @@ import { createResponsesRuntime } from "../adapters/pi/runtime.js";
 import { PiSessionStore } from "../adapters/pi/session-store.js";
 import { PostgreSqlGuideRepository } from "../adapters/postgres/guide-repository.js";
 import { migrate } from "../adapters/postgres/migrate.js";
+import { RedisContextCache } from "../adapters/redis/context-cache.js";
 import { BwikiSource } from "../adapters/web/bwiki-source.js";
 import { parseWebGuide } from "../adapters/web/metadata-parser.js";
 import { Clarification } from "../application/clarification.js";
 import {
 	createGuideTools,
 	registeredTurnTools,
+	type SupplementConfiguration,
 	type TurnTool,
-	TurnToolError,
 } from "../application/guide-tools.js";
 import {
 	IngestError,
@@ -27,7 +28,6 @@ import {
 } from "../application/ingest-guide.js";
 import type { AgentRuntime } from "../application/ports/agent.js";
 import type { GuideData } from "../application/ports/guide-data.js";
-import type { WebSupplement } from "../application/ports/guide-source.js";
 import {
 	GuideRetrieval,
 	type RetrievalLimits,
@@ -42,6 +42,7 @@ import {
 import type { TerminologyEntry } from "../domain/query-scope.js";
 import {
 	readAnswerConfig,
+	readCacheConfig,
 	readConfig,
 	readDatabaseConfig,
 	readGuideStorageConfig,
@@ -61,7 +62,7 @@ type QuestionRuntimeFactory = (context: {
 		  } & (
 				| {
 						readonly data: GuideData;
-						readonly supplement?: WebSupplement;
+						readonly supplement?: SupplementConfiguration;
 						readonly retrievalLimits?: RetrievalLimits;
 				  }
 				| { readonly tools: readonly TurnTool[] }
@@ -83,6 +84,7 @@ export async function startCli(
 		sessionManager: (turnId) => store.managerFor(turnId),
 	};
 	let pool: pg.Pool | undefined;
+	let cache: RedisContextCache | undefined;
 	let availability: QuestionAvailability = {
 		kind: "unavailable",
 		code: "MODEL_NOT_CONFIGURED",
@@ -115,30 +117,44 @@ export async function startCli(
 					data.vectorIndex,
 					data.config,
 				);
-				const supplement: WebSupplement = async (scope, budget, signal) => {
-					const config = await readWebConfig(env).catch(() => {
-						throw new TurnToolError("WEB_SOURCE_UNAVAILABLE");
-					});
-					if (!config) return "source_restricted";
-					return webSupplement({
-						source: new BwikiSource(),
-						permits: config.permits,
+				const source = new BwikiSource();
+				const webConfig = await readWebConfig(env).catch(
+					() => "WEB_SOURCE_UNAVAILABLE" as const,
+				);
+				const permits =
+					typeof webConfig === "object"
+						? webConfig.permits.filter((permit) => source.canFetch(permit))
+						: [];
+				let supplement: SupplementConfiguration | undefined;
+				if (webConfig === "WEB_SOURCE_UNAVAILABLE") supplement = webConfig;
+				else if (permits.length)
+					supplement = webSupplement({
+						source,
+						permits,
 						terms: terminology,
 						parse: parseWebGuide,
 						ingest,
 						archive: (page, s) => data.repository.archiveIncomplete(page, s),
-					})(scope, budget, signal);
-				};
+					});
 				questions = {
 					runtime,
 					data,
 					terminology,
 					mode: "guide",
-					supplement,
+					...(supplement ? { supplement } : {}),
 				};
 			}
 		}
 		if (questions) {
+			try {
+				const cacheConfig = readCacheConfig(env);
+				if (cacheConfig) cache = new RedisContextCache(cacheConfig);
+			} catch {
+				// 缓存配置错误不应让合法的模型或离线历史变得不可用。
+				process.stderr.write(
+					"CONTEXT_CACHE_CONFIGURATION_INVALID：Redis 配置无效，使用本地会话。\n",
+				);
+			}
 			const terms =
 				questions.mode === "guide"
 					? (questions.terminology ?? (await readTerminology()))
@@ -160,6 +176,7 @@ export async function startCli(
 					},
 					new Clarification(terms, config.currentGameVersion),
 					terms,
+					cache,
 				),
 			};
 		}
@@ -179,6 +196,7 @@ export async function startCli(
 	try {
 		await runCli(store, availability, io.input, io.output);
 	} finally {
+		cache?.close();
 		await pool?.end();
 	}
 }

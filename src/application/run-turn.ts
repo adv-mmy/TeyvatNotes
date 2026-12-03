@@ -8,6 +8,7 @@ import type {
 	QueryScope,
 	TerminologyEntry,
 } from "../domain/query-scope.js";
+import { BuildContext } from "./build-context.js";
 import { Clarification, type DialogueTurn } from "./clarification.js";
 import {
 	type ToolFailure,
@@ -15,11 +16,11 @@ import {
 	type TurnToolEnvironmentFactory,
 	TurnToolError,
 } from "./guide-tools.js";
-import type { AgentRunHost, AgentRuntime, JsonObject } from "./ports/agent.js";
+import type { AgentRunHost, AgentRuntime } from "./ports/agent.js";
+import type { ContextCache } from "./ports/context-cache.js";
 import type {
 	CitationSnapshot,
 	CommittedTurn,
-	SessionHistory,
 	TurnOutcome,
 	WritableSession,
 } from "./ports/session.js";
@@ -78,16 +79,6 @@ function validateAnswer(
 			: { status: "failed", code: "INVALID_ANSWER_STRUCTURE" };
 	}
 	return { status: "failed", code: "INVALID_ANSWER_STRUCTURE" };
-}
-
-function trustedHistory(history: SessionHistory) {
-	return history.turns.flatMap(({ prompt, outcome }) =>
-		outcome.status === "answered" ||
-		outcome.status === "needs_clarification" ||
-		outcome.status === "insufficient_evidence"
-			? [{ prompt, answer: outcome.text }]
-			: [],
-	);
 }
 
 function freezeScope(scope: QueryScope, turnId: string): FrozenQueryScope {
@@ -175,10 +166,12 @@ export class RunTurn {
 				validationDetail?: GuideValidationDetail;
 				validationPath?: GuideValidationPath;
 				elapsedMs: number;
+				contextCache?: "hit" | "miss" | "unavailable";
 			},
 		) => void = () => {},
 		private readonly clarification = new Clarification(),
 		private readonly terminology: readonly TerminologyEntry[] = [],
+		private readonly cache?: ContextCache,
 	) {}
 
 	pendingClarification(session: WritableSession) {
@@ -211,6 +204,7 @@ export class RunTurn {
 		signal: AbortSignal,
 	): Promise<CommittedTurn> {
 		const budget = new TurnBudget(this.limits, signal);
+		const context = new BuildContext(budget, this.cache);
 		const started = performance.now();
 		try {
 			const turnId = await session.begin(input.prompt);
@@ -227,7 +221,7 @@ export class RunTurn {
 				const proposed = budget.signal.aborted
 					? runtimeFailure()
 					: (input.preflight ??
-						(await this.runAgent(session, input, turnId, budget)));
+						(await this.runAgent(session, input, turnId, budget, context)));
 				const outcome: TurnProposal = signal.aborted
 					? { status: "cancelled" }
 					: budget.deadline.aborted
@@ -251,12 +245,30 @@ export class RunTurn {
 								? { ...outcome, versionCaution: true }
 								: outcome;
 				// 运行取消不能打断持久化。
+				const derived =
+					persisted.status === "cancelled" ? undefined : context.committed();
+				const scope = input.scope;
+				const topic =
+					persisted.status === "answered" && scope
+						? {
+								entityId: scope.entityId,
+								teamMode: scope.teamMode,
+								goal: scope.goal,
+								...(scope.versionScope.kind === "latest"
+									? {}
+									: { gameVersion: scope.versionScope.version }),
+							}
+						: undefined;
 				const committed = await session.commit({
 					turnId,
 					outcome: persisted,
 					...(clarification !== undefined ? { clarification } : {}),
+					...(derived || topic
+						? { context: { ...derived, ...(topic ? { topic } : {}) } }
+						: {}),
 				});
 				recorded = committed.outcome;
+				await context.warmAfterCommit(() => session.history());
 				if (recorded.status === "failed") {
 					validationDetail = outcome.validationDetail;
 					validationPath = outcome.validationPath;
@@ -272,6 +284,7 @@ export class RunTurn {
 					...(validationDetail ? { validationDetail } : {}),
 					...(validationPath ? { validationPath } : {}),
 					elapsedMs: Math.round(performance.now() - started),
+					...(context.cacheStatus ? { contextCache: context.cacheStatus } : {}),
 				});
 			}
 		} finally {
@@ -284,6 +297,7 @@ export class RunTurn {
 		input: TurnInput,
 		turnId: string,
 		budget: TurnBudget,
+		context: BuildContext,
 	): Promise<TurnProposal> {
 		const scope = input.scope ? freezeScope(input.scope, turnId) : undefined;
 		let environment: TurnToolEnvironment | undefined;
@@ -301,7 +315,7 @@ export class RunTurn {
 					if (terminal === "BUDGET_EXHAUSTED")
 						return { allowed: false, code: terminal };
 					if (terminal) throw new TurnToolError(terminal);
-					const prepared = budget.prepare(draft);
+					const prepared = context.prepare(draft);
 					if (prepared.allowed) input.onProgress?.("model");
 					return prepared;
 				},
@@ -320,9 +334,7 @@ export class RunTurn {
 				toolResultsDelivered: (callIds) => tools.confirmDelivery(callIds),
 			};
 			const history = session.history();
-			const conditions: JsonObject = scope
-				? { queryScope: { ...scope } }
-				: history.conditions;
+			const assembled = await context.assemble(history, scope);
 			const result = await this.runtime.run(
 				{
 					prompt: input.prompt,
@@ -331,8 +343,8 @@ export class RunTurn {
 						: {}),
 					tools: tools.definitions,
 					turnId,
-					priorTurns: scope ? [] : trustedHistory(history),
-					conditions,
+					...assembled,
+					trimContext: context.trim,
 				},
 				host,
 				budget.signal,

@@ -166,11 +166,18 @@ const tools: readonly TurnTool[] = Object.entries({
 	},
 }));
 
+const denseExcerpts = scenario === "guides-dense-excerpts";
 const excerptScenario =
+	denseExcerpts ||
 	scenario === "guides-observations" ||
 	scenario === "guides-observation-forged";
 const chosenExcerpt = "角色甲的队友备选：队友丙。";
+const controlExcerpt = "第一行：甲\f乙\x1b[2J\n第二行：丙。";
 const longExcerpt = `${"甲".repeat(359)}😀`;
+const denseList = Array.from({ length: 400 }, () => "- 甲乙").join("\n");
+const denseParagraphs = Array.from({ length: 400 }, () => "丙丁。").join(
+	"\n\n",
+);
 
 function guideData(): GuideData {
 	const chunk: GuideChunkMetadata = {
@@ -268,19 +275,26 @@ function guideData(): GuideData {
 				assert.ok(current);
 				return {
 					chunk: current,
-					body: excerptScenario
-						? id === alternate.id
-							? `${chosenExcerpt}\n\n辅助位置参考：队友丁。\n\n${longExcerpt}乙。\n* 列表原文\n| 表格原文 |`
-							: "只作测试的第一个证据窗口。"
-						: scenario === "guides-constraints"
-							? id === alternate.id
-								? "角色甲、队友丙、队友丁、队友戊组队，队友丙携带试验弓。"
-								: "角色甲、角色乙、队友丁、队友戊组队。"
-							: scenario === "guides-condition-unread"
-								? "角色甲的队友备选：队友丙。\n辅助位置参考：队友丁。"
-								: scenario === "guides-equipment"
-									? "阵容：角色甲＋队友丙＋队友丁＋队友戊；为队友丙装备试验弓。"
-									: "阵容：角色甲＋队友丙＋队友丁＋队友戊。",
+					body:
+						scenario === "guides-control-display"
+							? controlExcerpt
+							: denseExcerpts
+								? id === alternate.id
+									? denseParagraphs
+									: denseList
+								: excerptScenario
+									? id === alternate.id
+										? `${chosenExcerpt}\n\n辅助位置参考：队友丁。\n\n${longExcerpt}乙。\n* 列表原文\n| 表格原文 |`
+										: "只作测试的第一个证据窗口。"
+									: scenario === "guides-constraints"
+										? id === alternate.id
+											? "角色甲、队友丙、队友丁、队友戊组队，队友丙携带试验弓。"
+											: "角色甲、角色乙、队友丁、队友戊组队。"
+										: scenario === "guides-condition-unread"
+											? "角色甲的队友备选：队友丙。\n辅助位置参考：队友丁。"
+											: scenario === "guides-equipment"
+												? "阵容：角色甲＋队友丙＋队友丁＋队友戊；为队友丙装备试验弓。"
+												: "阵容：角色甲＋队友丙＋队友丁＋队友戊。",
 					complete: scenario !== "guides-truncated",
 				};
 			},
@@ -441,17 +455,28 @@ const runGuideModel: StreamFn = (model, context) => {
 		assert.ok(!Object.hasOwn(evidence, "body") && !Object.hasOwn(next, "body"));
 		assert.equal(evidence.documentVersionId, next.documentVersionId);
 		assert.notEqual(evidence.location, next.location);
-		assert.deepEqual(
-			next.excerpts.map(({ text }: { text: string }) => text),
-			[
+		const pieces = (data: { excerpts: { text: string }[] }) =>
+			data.excerpts.map(({ text }) => text);
+		if (denseExcerpts) {
+			assert.equal(pieces(evidence).join("\n"), denseList);
+			assert.equal(pieces(next).join("\n\n"), denseParagraphs);
+			assert.ok(
+				[...pieces(evidence), ...pieces(next)].every(
+					(text) => [...text].length <= 360,
+				),
+			);
+			assert.ok(
+				Buffer.byteLength(JSON.stringify([evidence, next]), "utf8") < 16_000,
+			);
+		} else
+			assert.deepEqual(pieces(next), [
 				chosenExcerpt,
 				"辅助位置参考：队友丁。",
 				longExcerpt,
 				"乙。",
 				"* 列表原文",
 				"| 表格原文 |",
-			],
-		);
+			]);
 		const chosen = next.excerpts[0];
 		assert.ok(
 			chosen &&
@@ -486,6 +511,21 @@ const runGuideModel: StreamFn = (model, context) => {
 		return gap();
 	}
 	if (scenario === "guides-condition-unread") return gap();
+	if (scenario === "guides-control-display") {
+		const excerpt = evidence.excerpts[0];
+		assert.equal(excerpt?.text, controlExcerpt);
+		return answer({
+			recommendations: [],
+			observations: [
+				{
+					kind: "role",
+					text: "按原文说明两项分工。",
+					excerptId: excerpt.excerptId,
+				},
+			],
+			gaps: [],
+		});
+	}
 	const formatProbe = {
 		text: "不能进入普通诊断的模拟正文",
 		evidenceIds: [evidence.evidenceId],

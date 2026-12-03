@@ -5,8 +5,10 @@ import { basename, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { JsonObject } from "../../application/ports/agent.js";
 import {
+	type CommittedContext,
 	type CommittedTurn,
 	type ConfirmedConditionUpdate,
+	maxSessionSummaryBytes,
 	type OpenSession,
 	type PendingClarification,
 	SessionError,
@@ -17,7 +19,7 @@ import {
 	type WritableSession,
 } from "../../application/ports/session.js";
 import { isSupplementGap } from "../../domain/answer-validation.js";
-import { isScopeDraft } from "../../domain/query-scope.js";
+import { isScopeDraft, isTeamTopic } from "../../domain/query-scope.js";
 
 const uuid =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -33,6 +35,7 @@ type JournalEvent =
 			turnId: string;
 			outcome: TurnOutcome;
 			clarification?: PendingClarification | null;
+			context?: CommittedContext;
 			pi: PiTrace | null;
 	  };
 
@@ -56,6 +59,24 @@ function object(value: unknown): value is Record<string, unknown> {
 
 function nonempty(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
+}
+
+function validContext(value: unknown): value is CommittedContext {
+	const digest = (text: unknown) =>
+		typeof text === "string" && /^[a-f0-9]{64}$/.test(text);
+	return (
+		object(value) &&
+		(value.topic === undefined || isTeamTopic(value.topic)) &&
+		(value.scopeKey === undefined || digest(value.scopeKey)) &&
+		(value.summary === undefined ||
+			(object(value.summary) &&
+				typeof value.summary.throughTurnId === "string" &&
+				uuid.test(value.summary.throughTurnId) &&
+				digest(value.summary.sourceKey) &&
+				nonempty(value.summary.text) &&
+				Buffer.byteLength(value.summary.text, "utf8") <=
+					maxSessionSummaryBytes))
+	);
 }
 
 function safeReference(value: unknown): boolean {
@@ -223,6 +244,7 @@ function parseJournal(sessionId: string, raw: string) {
 			) {
 				if (
 					!validOutcome(item.outcome) ||
+					(item.context !== undefined && !validContext(item.context)) ||
 					(item.clarification !== undefined &&
 						item.clarification !== null &&
 						(!validClarification(item.clarification) ||
@@ -243,6 +265,7 @@ function parseJournal(sessionId: string, raw: string) {
 					turnId: active.turnId,
 					prompt: active.prompt,
 					outcome: item.outcome,
+					...(item.context ? { context: item.context } : {}),
 				});
 				active = undefined;
 			} else throw new Error();
@@ -468,11 +491,13 @@ class ActiveSession implements WritableSession {
 		turnId,
 		outcome,
 		clarification,
+		context,
 	}: VerifiedTurn): Promise<CommittedTurn> {
 		const active = this.active;
 		if (
 			active?.turnId !== turnId ||
 			!validOutcome(outcome) ||
+			(context !== undefined && !validContext(context)) ||
 			(clarification &&
 				(!validClarification(clarification) ||
 					outcome.status !== "needs_clarification" ||
@@ -482,6 +507,7 @@ class ActiveSession implements WritableSession {
 		)
 			throw new SessionError("SESSION_FAILED");
 		const verified = structuredClone(outcome);
+		const derived = context ? { context: structuredClone(context) } : {};
 		const progress =
 			clarification === undefined
 				? {}
@@ -493,9 +519,15 @@ class ActiveSession implements WritableSession {
 				turnId,
 				outcome: verified,
 				pi,
+				...derived,
 				...progress,
 			});
-			const committed = { turnId, prompt: active.prompt, outcome: verified };
+			const committed = {
+				turnId,
+				prompt: active.prompt,
+				outcome: verified,
+				...derived,
+			};
 			const view = {
 				...this.view,
 				turns: [...this.view.turns, committed],
@@ -630,6 +662,7 @@ export class PiSessionStore implements SessionStore {
 						typeof item.turnId === "string" &&
 						uuid.test(item.turnId) &&
 						nonempty(item.prompt) &&
+						(item.context === undefined || validContext(item.context)) &&
 						validOutcome(item.outcome),
 				)
 			)

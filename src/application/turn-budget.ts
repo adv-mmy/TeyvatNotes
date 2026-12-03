@@ -48,15 +48,23 @@ export class TurnBudget {
 	prepare(draft: ModelRequestDraft): PreparedModelRequest {
 		this.signal.throwIfAborted();
 		draft.signal.throwIfAborted();
-		const estimate =
-			Buffer.byteLength(draft.serializedContext, "utf8") +
-			128 +
-			this.limits.maxOutputTokens;
+		const output = draft.compaction
+			? Math.min(1_024, this.limits.maxOutputTokens)
+			: this.limits.maxOutputTokens;
+		const estimate = this.estimate(draft.serializedContext, output);
 		if (estimate > this.limits.contextTokens)
 			return { allowed: false, code: "CONTEXT_WINDOW_EXCEEDED" };
+		const next = draft.compaction
+			? this.estimate(
+					draft.compaction.minimumAnswerContext,
+					this.limits.maxOutputTokens,
+				)
+			: 0;
+		if (next > this.limits.contextTokens)
+			return { allowed: false, code: "CONTEXT_WINDOW_EXCEEDED" };
 		if (
-			this.models >= this.limits.modelCalls ||
-			this.accountedTokens + estimate > this.limits.cumulativeTokens
+			this.models + (draft.compaction ? 2 : 1) > this.limits.modelCalls ||
+			this.accountedTokens + estimate + next > this.limits.cumulativeTokens
 		)
 			return { allowed: false, code: "BUDGET_EXHAUSTED" };
 		this.models++;
@@ -65,9 +73,13 @@ export class TurnBudget {
 		this.pendingEstimate = estimate;
 		return {
 			allowed: true,
-			maxOutputTokens: this.limits.maxOutputTokens,
+			maxOutputTokens: output,
 			deadline: AbortSignal.timeout(this.limits.modelMs),
 		};
+	}
+
+	private estimate(serializedContext: string, output: number) {
+		return Buffer.byteLength(serializedContext, "utf8") + 128 + output;
 	}
 
 	recordUsage(tokens: number): boolean {

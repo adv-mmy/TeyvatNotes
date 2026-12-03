@@ -280,10 +280,17 @@ function candidateWasDelivered(
 }
 
 /** 按结构和句界切分；偏移始终指向完整回读的同一份字符串。 */
-function guideExcerpts(body: string, evidenceId: string): GuideExcerpt[] {
-	const excerpts: GuideExcerpt[] = [];
+function guideExcerpts(body: string, nextId: () => string) {
+	let excerpts: GuideExcerpt[] = [];
 	const sentenceEnd = /[。！？；.!?;]/u;
-	function append(from: number, to: number) {
+	function fits(start: number, end: number) {
+		return (
+			end - start <= maxGuideExcerptCharacters ||
+			(end - start <= maxGuideExcerptCharacters * 2 &&
+				[...body.slice(start, end)].length <= maxGuideExcerptCharacters)
+		);
+	}
+	function append(from: number, to: number, joinPrevious = false) {
 		const raw = body.slice(from, to);
 		const trimmed = raw.trimStart();
 		const characters = [...trimmed.trimEnd()];
@@ -299,11 +306,11 @@ function guideExcerpts(body: string, evidenceId: string): GuideExcerpt[] {
 			const part = characters.slice(cursor, end).join("");
 			const next = offset + part.length;
 			if (part.trim()) {
-				excerpts.push({
-					excerptId: `x-${evidenceId}-${excerpts.length + 1}`,
-					start: offset,
-					end: next,
-				});
+				const previous =
+					joinPrevious && cursor === 0 ? excerpts.at(-1) : undefined;
+				if (previous && fits(previous.start, next))
+					excerpts[excerpts.length - 1] = { ...previous, end: next };
+				else excerpts.push({ excerptId: nextId(), start: offset, end: next });
 			}
 			offset = next;
 			cursor = end;
@@ -311,27 +318,68 @@ function guideExcerpts(body: string, evidenceId: string): GuideExcerpt[] {
 	}
 
 	let paragraph = 0;
+	let previousRow: "list" | "table" | undefined;
 	for (const match of body.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/gu)) {
 		const line = match[1] ?? "";
 		const blank = !line.trim();
-		const structural = /^[ \t]*(?:[-+]\s|[*#;:|]|\d+[.)]\s)/u.test(line);
+		const row = /^[ \t]*\|/u.test(line)
+			? "table"
+			: /^[ \t]*(?:[-+]\s|\*|\d+[.)]\s)/u.test(line)
+				? "list"
+				: undefined;
+		const structural = row !== undefined || /^[ \t]*[#;:]/u.test(line);
+		const joinPrevious = row !== undefined && row === previousRow;
+		previousRow = row;
 		if (!blank && !structural) continue;
 		append(paragraph, match.index);
-		if (structural) append(match.index, match.index + line.length);
+		if (structural)
+			append(match.index, match.index + line.length, joinPrevious);
 		paragraph = match.index + match[0].length;
 	}
 	append(paragraph, body.length);
-	return excerpts;
+	const encode = (spans: readonly GuideExcerpt[]) =>
+		spans.map(({ excerptId, start, end }) => ({
+			excerptId,
+			text: body.slice(start, end),
+		}));
+	const wireBytes = (value: JsonValue) =>
+		Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8");
+	const baseline = wireBytes(body);
+	let payload = encode(excerpts);
+	// 遇到大量独立短段，用实际序列化体积触发二次组合；不裁剪原文或放松整轮上限。
+	if (wireBytes(payload) > baseline + Math.max(512, Math.ceil(baseline / 3))) {
+		const grouped: GuideExcerpt[] = [];
+		for (const part of excerpts) {
+			const previous = grouped.at(-1);
+			if (previous && fits(previous.start, part.end))
+				grouped[grouped.length - 1] = { ...previous, end: part.end };
+			else grouped.push(part);
+		}
+		const compact = encode(grouped);
+		if (wireBytes(compact) < wireBytes(payload)) {
+			excerpts = grouped;
+			payload = compact;
+		}
+	}
+	return { excerpts, payload };
 }
+
+export type SupplementConfiguration = WebSupplement | "WEB_SOURCE_UNAVAILABLE";
 
 export function createGuideTools(
 	retrieval: GuideRetrieval,
-	supplement?: WebSupplement,
+	configured?: SupplementConfiguration,
 ): TurnToolEnvironmentFactory {
+	const supplement = typeof configured === "function" ? configured : undefined;
 	return (context) => {
 		const { scope, turnId } = context;
 		if (!scope) throw new TurnToolError("TOOL_FAILED");
 		const candidates = new Map<string, AuthorizedCandidate>();
+		const excerptNamespace = Buffer.from(
+			randomUUID().replaceAll("-", ""),
+			"hex",
+		).toString("base64url");
+		let excerptSequence = 0;
 		let webSpent = false;
 		let recheck: string | undefined;
 		let lastMiss: string | undefined;
@@ -365,11 +413,10 @@ export function createGuideTools(
 					return true;
 				},
 				async execute(_call, signal) {
+					if (!supplement) throw new TurnToolError("TOOL_FAILED");
 					if (!context.budget.canFinishSupplement)
 						throw new TurnToolError("BUDGET_EXHAUSTED");
-					const status = supplement
-						? await supplement(scope, context.budget, signal)
-						: "source_restricted";
+					const status = await supplement(scope, context.budget, signal);
 					if (status === "indexed") {
 						// 重检是必经步骤，预算已尽时也不再花一次模型请求来提出重检。
 						if (!context.budget.hasToolCapacity)
@@ -462,7 +509,10 @@ export function createGuideTools(
 							? chunk.applicability
 							: undefined;
 					const evidenceId = randomUUID();
-					const excerpts = guideExcerpts(body, evidenceId);
+					const { excerpts, payload } = guideExcerpts(
+						body,
+						() => `x${excerptNamespace}.${(++excerptSequence).toString(36)}`,
+					);
 					const citation = {
 						source: chunk.title,
 						url: chunk.sourceUrl,
@@ -497,10 +547,7 @@ export function createGuideTools(
 						content: {
 							status: "complete",
 							evidenceId,
-							excerpts: excerpts.map(({ excerptId, start, end }) => ({
-								excerptId,
-								text: body.slice(start, end),
-							})),
+							excerpts: payload,
 							sourceUrl: chunk.sourceUrl,
 							documentVersionId: chunk.documentVersionId,
 							location: chunk.location,
@@ -515,7 +562,12 @@ export function createGuideTools(
 				},
 			},
 		];
-		const env = registeredTurnTools(tools, (observations, evidence) => {
+		const enabled = supplement
+			? tools
+			: tools.filter(
+					({ definition }) => definition.name !== "search_web_guides",
+				);
+		const env = registeredTurnTools(enabled, (observations, evidence) => {
 			const readIds = new Set(
 				observations
 					.filter(({ call }) => call.name === "read_guide")
@@ -559,20 +611,29 @@ export function createGuideTools(
 			async executeBatch(batch) {
 				const results = await env.executeBatch(batch);
 				if (
-					!supplement ||
 					webSpent ||
 					candidates.size ||
 					scope.versionScope.kind === "unknown_reference"
 				)
 					return results;
-				// 给模型提示但不提前授权；批次中一旦命中，连未命中项也不提示补查。
-				return results.map((result) =>
+				const isLocalMiss = (result: ToolResult) =>
 					result.ok &&
 					isObject(result.content) &&
 					result.content.status === "miss" &&
 					batch.calls.some(
 						({ id, name }) => id === result.id && name === "search_guides",
+					);
+				if (!supplement) {
+					if (
+						configured === "WEB_SOURCE_UNAVAILABLE" &&
+						results.some(isLocalMiss)
 					)
+						throw new TurnToolError(configured);
+					return results;
+				}
+				// 给模型提示但不提前授权；批次中一旦命中，连未命中项也不提示补查。
+				return results.map((result) =>
+					result.ok && isObject(result.content) && isLocalMiss(result)
 						? {
 								...result,
 								content: { ...result.content, nextTool: "search_web_guides" },

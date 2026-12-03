@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -73,8 +73,12 @@ async function open(t: TestContext, scenario: string) {
 		},
 	};
 	api.send("/new");
-	await api.until(/已创建会话/u);
-	return api;
+	const [, sessionId] = await api.until(/已创建会话 ([0-9a-f-]{36})/u);
+	assert.ok(sessionId);
+	return {
+		...api,
+		readJournal: () => readFile(join(root, sessionId, "turns.jsonl"), "utf8"),
+	};
 }
 
 for (const scenario of ["guides-hit", "guides-exact"]) {
@@ -153,6 +157,22 @@ for (const [scenario, detail] of [
 }
 
 test(
+	"真实 CLI＋Pi：两份密集分块不耗尽默认上下文，原文不丢失",
+	linux,
+	async (t) => {
+		const cli = await open(t, "guides-dense-excerpts");
+		cli.send("小甲 7.1 通用配队");
+		await cli.until(/配队思路：/u);
+		await cli.until(/引用：隔离攻略 G-01｜7.1｜第 8 段/u);
+		await cli.close();
+		const [trace] = cli.diagnostics();
+		assert.equal(trace.status, "answered");
+		assert.deepEqual([trace.modelCalls, trace.toolCalls], [3, 3]);
+		assert.doesNotMatch(cli.output(), /CONTEXT_WINDOW_EXCEEDED/u);
+	},
+);
+
+test(
 	"真实 CLI＋Pi：按编号定位同篇攻略的第二个回读窗口，历史可恢复",
 	linux,
 	async (t) => {
@@ -206,6 +226,41 @@ test(
 			/配队思路：|引用：|x-forged-test-id|validationPath/u,
 		);
 		assert.doesNotMatch(cli.errors(), /x-forged-test-id|队友丙/u);
+	},
+);
+
+test(
+	"真实 CLI＋Pi：引用快照保留控制字符，显示和历史回放统一清理",
+	linux,
+	async (t) => {
+		const cli = await open(t, "guides-control-display");
+		cli.send("小甲 7.1 通用配队");
+		const displayed =
+			/引用：隔离攻略 G-01[^\n]*\n第一行：甲 乙 \[2J\n第二行：丙。\n原文：https:\/\/example\.test\/guide/u;
+		await cli.until(displayed);
+		const beforeHistory = await cli.readJournal();
+		cli.send("/history");
+		await cli.until(/问题：小甲 7.1 通用配队/u);
+		await cli.until(displayed);
+		await cli.close();
+		for (const control of ["\f", "\x1b"])
+			assert.equal(cli.output().includes(control), false);
+		const journal = await cli.readJournal();
+		assert.equal(journal, beforeHistory);
+		const entries = journal
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		const saved = entries.find((entry) => entry.type === "turn_committed");
+		assert.equal(saved?.outcome.status, "answered");
+		assert.equal(
+			saved.outcome.citations[0]?.excerpt,
+			"第一行：甲\f乙\x1b[2J\n第二行：丙。",
+		);
+		assert.deepEqual(
+			cli.diagnostics().map(({ modelCalls }) => modelCalls),
+			[3],
+		);
 	},
 );
 

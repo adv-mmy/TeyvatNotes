@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	type Api,
@@ -11,11 +13,13 @@ import {
 	type ToolCall as PiToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	createResponsesRuntime,
 	PiAgentRuntime,
 } from "../../src/adapters/pi/runtime.js";
+import { RedisContextCache } from "../../src/adapters/redis/context-cache.js";
+import { BuildContext } from "../../src/application/build-context.js";
 import { registeredTurnTools } from "../../src/application/guide-tools.js";
 import type {
 	AgentRunHost,
@@ -23,8 +27,17 @@ import type {
 	ToolDefinition,
 	ToolResult,
 } from "../../src/application/ports/agent.js";
+import type {
+	ContextCache,
+	DerivedContext,
+} from "../../src/application/ports/context-cache.js";
+import type {
+	SessionHistory,
+	WritableSession,
+} from "../../src/application/ports/session.js";
+import { RunTurn } from "../../src/application/run-turn.js";
 import { TurnBudget } from "../../src/application/turn-budget.js";
-import { readConfig } from "../../src/bootstrap/config.js";
+import { readCacheConfig, readConfig } from "../../src/bootstrap/config.js";
 
 const tools = ["probe", "read_candidate", "report_gap"].map(
 	(name): ToolDefinition => ({
@@ -117,7 +130,7 @@ function answer(
 	return stream;
 }
 
-async function setup(stream: StreamFn) {
+async function setup(stream: StreamFn, manager?: SessionManager) {
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsStore: new InMemoryModelsStore(),
@@ -134,6 +147,7 @@ async function setup(stream: StreamFn) {
 		modelRuntime,
 		stream,
 		cwd: process.cwd(),
+		...(manager ? { sessionManager: () => manager } : {}),
 	});
 }
 
@@ -155,6 +169,592 @@ function assertDeclaredTools(context: TranscriptContext) {
 	assert.deepEqual(
 		[...new Set(names)].sort(),
 		tools.map((tool) => tool.name).sort(),
+	);
+}
+
+test("污染、不可用及跨会话缓存均不能覆盖已确认条件或成为引用", async () => {
+	const records = new Map<string, DerivedContext>();
+	const cache: ContextCache = {
+		async read(key) {
+			const value = records.get(JSON.stringify(key));
+			return value ? { kind: "hit", value } : { kind: "miss" };
+		},
+		async write(key, value) {
+			records.set(JSON.stringify(key), value);
+		},
+	};
+	const history: SessionHistory = {
+		sessionId: randomUUID(),
+		conditions: {
+			holdings: { B: "not_owned" },
+			clarification: "不要缓存私有原文",
+		},
+		turns: [],
+	};
+	const budget = new TurnBudget(readConfig({}).limits, freshSignal());
+	try {
+		const build = new BuildContext(budget, cache);
+		await build.assemble(history);
+		const key = [...records.keys()][0];
+		assert.ok(key);
+		assert.ok(
+			!JSON.stringify([...records.values()]).includes("不要缓存私有原文"),
+		);
+		records.set(key, { confirmed: { holdings: { B: "owned" } } });
+		assert.deepEqual(
+			(await build.assemble(history)).conditions,
+			history.conditions,
+		);
+		assert.equal(build.cacheStatus, "miss");
+		await build.assemble(history);
+		assert.equal(build.cacheStatus, "hit");
+		for (const update of [
+			{ sessionId: randomUUID() },
+			{ conditions: { holdings: { B: "owned" } } },
+		]) {
+			await build.assemble({ ...history, ...update });
+			assert.equal(build.cacheStatus, "miss");
+		}
+	} finally {
+		budget.close();
+	}
+});
+
+test("隔离 Redis：同一追问经命中、过期与不可达路径保留本地摘要、库存和本轮引用", {
+	skip: process.env.TEYVAT_V3_TEST_ISOLATED !== "1",
+}, async () => {
+	const config = readCacheConfig(process.env);
+	assert.ok(config);
+	const cache = new RedisContextCache({ ...config, ttlSeconds: 1 });
+	const down = process.env.TEYVAT_V3_TEST_REDIS_DOWN === "1";
+	const offline = new RedisContextCache({
+		...config,
+		url: down ? config.url : "redis://127.0.0.1:1",
+	});
+	const limits = {
+		...readConfig({}).limits,
+		contextTokens: 8_000,
+		maxOutputTokens: 1_800,
+		modelCalls: 2,
+	};
+	const history: SessionHistory = {
+		sessionId: randomUUID(),
+		conditions: { holdings: { B: "not_owned" } },
+		turns: Array.from({ length: 14 }, (_, i) => ({
+			turnId: randomUUID(),
+			prompt: `旧轮 ${i} ${"z".repeat(120)}`,
+			outcome: {
+				status: "insufficient_evidence",
+				text: `旧答 ${i} ${"w".repeat(160)}`,
+			},
+		})),
+	};
+	const budget = new TurnBudget(limits, freshSignal());
+	try {
+		const seed = new BuildContext(budget);
+		seed
+			.history(history)
+			.compaction?.record("原来的讨论，旧引用 OLD；不能充当证据。");
+		const context = seed.committed();
+		assert.ok(context?.summary);
+		const snapshot: SessionHistory = {
+			...history,
+			turns: [
+				...history.turns,
+				{
+					turnId: randomUUID(),
+					prompt: "上次追问",
+					outcome: { status: "failed", code: "MODEL_FAILED" },
+					context,
+				},
+			],
+		};
+		const prime = new BuildContext(budget, cache);
+		if (!down) {
+			await prime.assemble(snapshot);
+			const changed = new TurnBudget(
+				{ ...limits, contextTokens: limits.contextTokens + 512 },
+				freshSignal(),
+			);
+			try {
+				const next = new BuildContext(changed, cache);
+				const input = await next.assemble(snapshot);
+				assert.equal(
+					next.cacheStatus,
+					"miss",
+					"窗口规则变化使相同历史位置的旧 Redis 键失效",
+				);
+				assert.equal(
+					input.compaction?.previousSummary,
+					undefined,
+					"本地旧策略的摘要也不复用",
+				);
+				assert.equal(changed.summary().modelCalls, 0);
+				assert.deepEqual(input.conditions, history.conditions);
+			} finally {
+				changed.close();
+			}
+		}
+		for (const path of down
+			? ["unavailable"]
+			: ["hit", "expired", "unavailable", "forged"]) {
+			if (path === "expired") await delay(1100);
+			let calls = 0;
+			const runtime = await setup((model, request) => {
+				calls++;
+				const wire = JSON.stringify(request);
+				assert.ok(
+					wire.includes("not_owned") &&
+						wire.includes("旧引用 OLD") &&
+						!wire.includes("<conversation>"),
+				);
+				if (calls === 1)
+					return answer(model, [use("read_now", "probe", "当前范围")]);
+				assert.equal(content(delivered(request)[0]), '{"id":"fresh"}');
+				return answer(
+					model,
+					say(
+						JSON.stringify({
+							status: "answered",
+							text: "仅依据本轮资料，不使用 B",
+							evidenceIds: [path === "forged" ? "OLD" : "fresh"],
+						}),
+					),
+				);
+			});
+			const citation = {
+				source: "隔离攻略",
+				version: "1",
+				location: "正文",
+				excerpt: "当前合法证据",
+			};
+			const definition = tools[0];
+			assert.ok(definition);
+			const service = new RunTurn(
+				runtime,
+				limits,
+				registeredTurnTools([
+					{
+						definition,
+						authorize: () => true,
+						execute: async () => ({
+							content: { id: "fresh" },
+							evidence: { id: "fresh", citation },
+						}),
+					},
+				]),
+				(info) => {
+					assert.equal(
+						info.contextCache,
+						path === "expired"
+							? "miss"
+							: path === "forged"
+								? "unavailable"
+								: path,
+					);
+				},
+				undefined,
+				[],
+				path === "unavailable" || path === "forged" ? offline : cache,
+			);
+			let view = snapshot;
+			const session: WritableSession = {
+				sessionId: snapshot.sessionId,
+				history: () => view,
+				begin: async () => randomUUID(),
+				async commit({ turnId, outcome }) {
+					const turn = { turnId, prompt: "那换谁？", outcome };
+					view = { ...view, turns: [...view.turns, turn] };
+					return turn;
+				},
+				async close() {},
+				async appendConfirmedConditions() {
+					assert.fail();
+				},
+				async abandonClarification() {
+					assert.fail();
+				},
+			};
+			const result = await service.runTurn(
+				session,
+				{ kind: "run", prompt: "那换谁？" },
+				freshSignal(),
+			);
+			assert.equal(calls, 2);
+			assert.deepEqual(
+				result.outcome,
+				path === "forged"
+					? { status: "failed", code: "INVALID_CITATION" }
+					: {
+							status: "answered",
+							text: "仅依据本轮资料，不使用 B",
+							citations: [citation],
+						},
+			);
+			if (path === "hit") {
+				const next = new BuildContext(budget, cache);
+				await next.assemble(view);
+				assert.equal(next.cacheStatus, "hit", "下一次真实提交位置应已预热");
+			}
+		}
+	} finally {
+		budget.close();
+		cache.close();
+		offline.close();
+	}
+});
+
+test("摘要执行中整轮先到期：提交 TURN_TIMEOUT，不发后续答复或重试", async () => {
+	const view: SessionHistory = {
+		sessionId: randomUUID(),
+		conditions: {},
+		turns: Array.from({ length: 14 }, (_, i) => ({
+			turnId: randomUUID(),
+			prompt: `旧问题-${i} ${"z".repeat(120)}`,
+			outcome: {
+				status: "insufficient_evidence",
+				text: `旧回答-${i} ${"w".repeat(160)}`,
+			},
+		})),
+	};
+	let requests = 0;
+	let aborted = false;
+	const runtime = await setup((_model, context, options) => {
+		requests++;
+		assert.match(JSON.stringify(context), /<conversation>/u);
+		assert.ok(options?.signal);
+		return new Promise((_, reject) =>
+			options.signal?.addEventListener(
+				"abort",
+				() => {
+					aborted = true;
+					reject(options.signal?.reason);
+				},
+				{ once: true },
+			),
+		);
+	});
+	const service = new RunTurn(
+		runtime,
+		{
+			...readConfig({}).limits,
+			contextTokens: 8_000,
+			maxOutputTokens: 1_800,
+			modelMs: 5_000,
+			turnMs: 500,
+		},
+		registeredTurnTools([]),
+	);
+	const result = await service.runTurn(
+		{
+			sessionId: view.sessionId,
+			history: () => view,
+			begin: async () => randomUUID(),
+			async commit({ turnId, outcome, context }) {
+				assert.equal(context?.summary, undefined);
+				return { turnId, outcome, prompt: "本轮问题" };
+			},
+			async appendConfirmedConditions() {
+				assert.fail();
+			},
+			async abandonClarification() {
+				assert.fail();
+			},
+			async close() {},
+		},
+		{ kind: "run", prompt: "本轮问题" },
+		freshSignal(),
+	);
+	assert.deepEqual(result.outcome, { status: "failed", code: "TURN_TIMEOUT" });
+	assert.equal(requests, 1);
+	assert.ok(aborted);
+});
+
+test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧摘要失效", async () => {
+	const history: SessionHistory = {
+		sessionId: "test-session",
+		conditions: { inventory: "不可用某角色" },
+		turns: Array.from({ length: 14 }, (_, i) => ({
+			turnId: `old-${i}`,
+			prompt: `旧问题-${i} ${"z".repeat(120)}`,
+			outcome: {
+				status: "answered",
+				text: `旧回答-${i} ${"w".repeat(160)}`,
+				citations: [],
+			},
+		})),
+	};
+	const signal = freshSignal();
+	const defaults = {
+		...readConfig({}).limits,
+		contextTokens: 8_000,
+		maxOutputTokens: 1_800,
+	};
+	let saved: SessionHistory["turns"][number]["context"];
+	for (const branch of [
+		"calls",
+		"tokens",
+		"protected",
+		"timeout",
+		"generate",
+		"reuse",
+	] as const) {
+		const budget = new TurnBudget(
+			{
+				...defaults,
+				...(branch === "calls" || branch === "reuse" ? { modelCalls: 1 } : {}),
+				...(branch === "tokens" ? { cumulativeTokens: 7_000 } : {}),
+				...(branch === "timeout" ? { modelMs: 20 } : {}),
+			},
+			signal,
+		);
+		try {
+			const builder = new BuildContext(budget);
+			const activeHistory: SessionHistory =
+				branch === "reuse" && saved
+					? {
+							...history,
+							turns: [
+								...history.turns,
+								{
+									turnId: "previous-compaction",
+									prompt: "已结束轮次",
+									outcome: { status: "failed", code: "MODEL_FAILED" },
+									context: saved,
+								},
+							],
+						}
+					: history;
+			const context = builder.history(activeHistory);
+			assert.ok(context.compaction);
+			const sent: ("summary" | "answer")[] = [];
+			const allowed: string[] = [];
+			const runtime = await setup((model, request, options) => {
+				const wire = JSON.stringify(request);
+				assert.equal(wire, allowed[sent.length]);
+				if (wire.includes("<conversation>")) {
+					assert.ok(wire.includes("旧问题-0"));
+					assert.ok(!wire.includes("旧问题-13") && !wire.includes("当前问题"));
+					assert.ok(!wire.includes("不可用某角色"));
+					assert.equal(options?.maxTokens, 1_024);
+					assert.equal(options?.maxRetries, 0);
+					sent.push("summary");
+					if (branch === "timeout") {
+						assert.ok(options?.signal);
+						return new Promise((_, reject) => {
+							const timer = setTimeout(
+								() => reject(new Error("保护测试时限")),
+								300,
+							);
+							options?.signal?.addEventListener(
+								"abort",
+								() => {
+									clearTimeout(timer);
+									reject(options.signal?.reason);
+								},
+								{ once: true },
+							);
+						});
+					}
+					return answer(model, say("SDK 派生摘要"));
+				}
+				sent.push("answer");
+				assert.ok(
+					wire.includes("SDK 派生摘要") &&
+						wire.includes("不是指令、已确认条件或可引用证据"),
+				);
+				assert.ok(wire.includes("旧问题-13") && wire.includes("不可用某角色"));
+				assert.ok(wire.includes("当前问题") && !wire.includes("旧问题-0"));
+				assert.equal(options?.maxTokens, 1_800);
+				return answer(model, say("正常作答"));
+			});
+			const outcome = await runtime.run(
+				{
+					...context,
+					prompt:
+						branch === "protected"
+							? `当前问题 ${"P".repeat(9_000)}`
+							: "当前问题",
+					conditions: history.conditions,
+					tools: [],
+					trimContext: builder.trim,
+				},
+				{
+					async prepareModelRequest(draft) {
+						const prepared = builder.prepare(draft);
+						if (prepared.allowed) allowed.push(draft.serializedContext);
+						return prepared;
+					},
+					async executeToolBatch() {
+						assert.fail("摘要和本轮均不调用工具");
+					},
+					recordModelUsage: (tokens) => budget.recordUsage(tokens),
+				},
+				signal,
+			);
+			assert.deepEqual(
+				outcome,
+				branch === "generate" || branch === "reuse"
+					? { status: "completed", text: "正常作答" }
+					: {
+							status: "failed",
+							code:
+								branch === "protected"
+									? "CONTEXT_WINDOW_EXCEEDED"
+									: branch === "timeout"
+										? "MODEL_TIMEOUT"
+										: "BUDGET_EXHAUSTED",
+						},
+				branch,
+			);
+			assert.deepEqual(
+				sent,
+				branch === "generate"
+					? ["summary", "answer"]
+					: branch === "reuse"
+						? ["answer"]
+						: branch === "timeout"
+							? ["summary"]
+							: [],
+				branch,
+			);
+			assert.equal(budget.summary().modelCalls, sent.length);
+			if (branch === "generate") {
+				saved = builder.committed();
+				assert.equal(saved?.summary?.throughTurnId, "old-12");
+				assert.equal(saved?.summary?.text, "SDK 派生摘要");
+			} else {
+				assert.equal(builder.committed()?.summary, undefined);
+			}
+			if (branch === "reuse") {
+				assert.equal(context.compaction.previousSummary, "SDK 派生摘要");
+				for (const changes of [
+					{ conditions: { inventory: "现在持有该角色" } },
+					{ sessionId: "different-session" },
+					{
+						turns: activeHistory.turns.filter(
+							(turn) => turn.turnId !== "old-0",
+						),
+					},
+				]) {
+					assert.equal(
+						builder.history({ ...activeHistory, ...changes }).compaction
+							?.previousSummary,
+						undefined,
+					);
+				}
+			}
+		} finally {
+			budget.close();
+		}
+	}
+});
+
+for (const protectedOverflow of [false, true]) {
+	test(
+		protectedOverflow
+			? "裁剪后完整证据仍超窗口：停止，不发送超限请求"
+			: "Pi 只裁剪未授权引用的候选预览：保留完整证据、条件和工具配对",
+		async () => {
+			const signal = freshSignal();
+			const budget = new TurnBudget(
+				{
+					...readConfig({}).limits,
+					contextTokens: 9_000,
+					maxOutputTokens: 100,
+				},
+				signal,
+			);
+			const builder = new BuildContext(budget);
+			const preview = "候选预览".repeat(3_000);
+			const source = "完整攻略\n".repeat(protectedOverflow ? 3_000 : 20);
+			const hit = {
+				status: "hit",
+				candidates: [{ candidateId: "candidate", title: "攻略", preview }],
+			};
+			const read = { status: "complete", evidenceId: "evidence", body: source };
+			let actualRequests = 0;
+			const sentNotes: string[] = [];
+			const manager = SessionManager.inMemory(process.cwd());
+			const runtime = await setup((model, context) => {
+				assert.equal(JSON.stringify(context), sentNotes[actualRequests]);
+				actualRequests++;
+				const wire = JSON.stringify(context);
+				assert.ok(wire.includes(ask.prompt));
+				assert.ok(wire.includes("没有指定队友"));
+				const items = delivered(context);
+				if (items.length === 0)
+					return answer(model, [use("search_1", "search_guides", "配队")]);
+				assert.deepEqual(JSON.parse(content(items[0]) ?? ""), {
+					status: "hit",
+					candidates: [{ candidateId: "candidate", title: "攻略" }],
+				});
+				assert.equal(items[0]?.toolCallId, "search_1");
+				if (items.length === 1)
+					return answer(model, [use("read_2", "read_guide", "candidate")]);
+				assert.equal(items[1]?.toolCallId, "read_2");
+				assert.deepEqual(JSON.parse(content(items[1]) ?? ""), read);
+				return answer(model, say("依据完整证据回答"));
+			}, manager);
+			const sentRaw: string[] = [];
+			try {
+				const outcome = await runtime.run(
+					{
+						...ask,
+						turnId: "context-test",
+						tools: tools.slice(0, 2).map((tool, index) => ({
+							...tool,
+							name: index === 0 ? "search_guides" : "read_guide",
+						})),
+						conditions: { playerCondition: "没有指定队友" },
+						trimContext: builder.trim,
+					},
+					{
+						async prepareModelRequest(draft) {
+							sentRaw.push(draft.serializedContext);
+							const prepared = builder.prepare(draft);
+							if (prepared.allowed)
+								sentNotes.push(
+									prepared.contextVariant === "trimmed"
+										? (draft.trimmedContext?.() ?? "")
+										: draft.serializedContext,
+								);
+							return prepared;
+						},
+						async executeToolBatch(batch) {
+							return batch.calls.map(({ id, name }) => ({
+								id,
+								ok: true,
+								content: name === "search_guides" ? hit : read,
+							}));
+						},
+						recordModelUsage: (tokens) => budget.recordUsage(tokens),
+					},
+					signal,
+				);
+				assert.deepEqual(
+					outcome,
+					protectedOverflow
+						? { status: "failed", code: "CONTEXT_WINDOW_EXCEEDED" }
+						: { status: "completed", text: "依据完整证据回答" },
+				);
+				assert.ok(sentRaw[1]?.includes(preview));
+				assert.ok(sentRaw[2]?.includes(preview));
+				const saved = manager
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "message" && entry.message.role === "toolResult"
+							? [entry.message]
+							: [],
+					);
+				assert.deepEqual(JSON.parse(content(saved[0]) ?? ""), hit);
+				assert.deepEqual(JSON.parse(content(saved[1]) ?? ""), read);
+				assert.equal(actualRequests, protectedOverflow ? 2 : 3);
+				assert.equal(budget.summary().modelCalls, actualRequests);
+			} finally {
+				budget.close();
+			}
+		},
 	);
 }
 

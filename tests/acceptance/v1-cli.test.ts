@@ -16,6 +16,7 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { PiSessionStore } from "../../src/adapters/pi/session-store.js";
+import { BuildContext } from "../../src/application/build-context.js";
 import { TurnBudget } from "../../src/application/turn-budget.js";
 import { readConfig } from "../../src/bootstrap/config.js";
 
@@ -26,6 +27,58 @@ const entry = fileURLToPath(
 const fixture = fileURLToPath(
 	new URL("../fixtures/pi-controlled-model.js", import.meta.url),
 );
+
+test("会话重开后能复用 Pi 摘要，原始轮次未被覆写", linuxOnly, async (t) => {
+	const directory = await rootFor(t);
+	const store = new PiSessionStore(directory, process.cwd());
+	const session = await store.create();
+	const sessionId = session.sessionId;
+	const budget = new TurnBudget(
+		readConfig({}).limits,
+		new AbortController().signal,
+	);
+	t.after(() => budget.close());
+	await session.begin("早期问题").then((turnId) =>
+		session.commit({
+			turnId,
+			outcome: { status: "insufficient_evidence", text: "早期回答" },
+		}),
+	);
+	await session.begin("最近问题").then((turnId) =>
+		session.commit({
+			turnId,
+			outcome: { status: "insufficient_evidence", text: "最近回答" },
+		}),
+	);
+	const before = session.history();
+	const builder = new BuildContext(budget);
+	builder.history(before).compaction?.record("已核验的 Pi 摘要夹具");
+	const context = builder.committed();
+	assert.ok(context?.summary);
+	await session.begin("触发压缩的轮次").then((turnId) =>
+		session.commit({
+			turnId,
+			outcome: { status: "failed", code: "MODEL_FAILED" },
+			context,
+		}),
+	);
+	await session.close();
+	const reopened = await store.open(sessionId);
+	assert.equal(reopened.mode, "write");
+	if (reopened.mode !== "write") return;
+	try {
+		assert.deepEqual(
+			reopened.session.history().turns.slice(0, 2),
+			before.turns,
+		);
+		assert.equal(
+			builder.history(reopened.session.history()).compaction?.previousSummary,
+			context.summary.text,
+		);
+	} finally {
+		await reopened.session.close();
+	}
+});
 
 async function rootFor(t: TestContext) {
 	const base = await realpath(tmpdir());

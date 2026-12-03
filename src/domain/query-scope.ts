@@ -62,6 +62,21 @@ export interface PlayerInventory {
 	readonly equipmentHoldings?: Readonly<Record<string, Holding>>;
 }
 
+/** 上轮已经答复的配队主题；不包含库存、单轮排除项、引用或版本回退许可。 */
+export type TeamTopic = Pick<QueryScope, "entityId" | "goal" | "teamMode"> & {
+	readonly gameVersion?: string;
+};
+
+export function isTeamTopic(value: unknown): value is TeamTopic {
+	return (
+		isScopeDraft(value) &&
+		Boolean(value.entityId && value.teamMode && value.goal === "配队") &&
+		Object.keys(value).every((key) =>
+			["entityId", "goal", "teamMode", "gameVersion"].includes(key),
+		)
+	);
+}
+
 type KnownItems =
 	| { kind: "unknown" }
 	| { kind: "known"; items: readonly string[] };
@@ -441,7 +456,27 @@ function splitInventoryClauses(
 export function parseQuestion(
 	prompt: string,
 	terms: readonly TerminologyEntry[],
+	topic?: TeamTopic,
 ): ScopeDraft {
+	if (topic) {
+		// 只继承明确指回上轮的替换意图；夹带另一角色／版本／目标的提问仍走正常解析。
+		const follow =
+			/(?:那(?:么)?|所以)?(?:该|应该|可以|能)?(?:换谁|换成谁|用谁替代|用谁替换|怎么替换|怎么办)[呢啊]?[?？。！!\s]*$/u.exec(
+				prompt.trim(),
+			);
+		if (follow) {
+			const prefix = prompt
+				.trim()
+				.slice(0, follow.index)
+				.replace(/[\s，,；;。]+$/u, "");
+			const { input, facts } = splitInventoryClauses(prefix, terms);
+			if (!input && (facts === null || facts.length || !prefix))
+				return {
+					...topic,
+					...(facts === null || facts.length ? { inventoryFacts: facts } : {}),
+				};
+		}
+	}
 	const { input, facts } = splitInventoryClauses(prompt, terms);
 	const entityId = one(matchingNames(input, terms, "character", false));
 	const versions = [

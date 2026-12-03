@@ -21,6 +21,43 @@ const terms = [
 	{ category: "artifact", name: "试验套", aliases: ["小套"] },
 ] as const;
 
+test("替换追问只继承明确的上轮主题；未知库存仍追问，换题不串范围", () => {
+	const topic = {
+		entityId: "角色甲",
+		goal: "配队",
+		teamMode: "inventory",
+		gameVersion: "7.1",
+	} as const;
+	for (const prompt of [
+		"我没有队友丙，那换谁？",
+		"我没有队友丙该怎么办",
+		"我没抽到队友丙，可以用谁替代呢？",
+	]) {
+		const parsed = parseQuestion(prompt, terms, topic);
+		assert.deepEqual(parsed, {
+			...topic,
+			inventoryFacts: [
+				{ category: "character", id: "队友丙", state: "not_owned" },
+			],
+		});
+	}
+	assert.deepEqual(parseQuestion("那换谁？", terms, topic), topic);
+	assert.equal(
+		parseQuestion("我没有未知队友，那换谁？", terms, topic).inventoryFacts,
+		null,
+	);
+	for (const question of [
+		"角色乙 7.2 怎么配队",
+		"角色乙怎么办？",
+		"其他任务怎么办？",
+		"我没有队友丙吗？",
+	])
+		assert.deepEqual(
+			parseQuestion(question, terms, topic),
+			parseQuestion(question, terms),
+		);
+});
+
 test("未提及不是未持有；角色、武器别名按类别排除，歧义与互相矛盾先澄清", () => {
 	const resolve = (s: string) =>
 		resolveScope(parseQuestion(`小甲 7.1 怎么配队，${s}`, terms), {

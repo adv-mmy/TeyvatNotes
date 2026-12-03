@@ -14,6 +14,9 @@ services:
       TEYVAT_EMBEDDING_MODEL: ${TEYVAT_EMBEDDING_MODEL:-qwen3-embedding:0.6b}
       TEYVAT_EMBEDDING_DIMENSIONS: ${TEYVAT_EMBEDDING_DIMENSIONS:-1024}
       TEYVAT_FETCH_CALLS: ${TEYVAT_FETCH_CALLS:-3}
+      TEYVAT_REDIS_URL: ${TEYVAT_REDIS_URL:-redis://redis:6379}
+      TEYVAT_REDIS_TIMEOUT_MS: ${TEYVAT_REDIS_TIMEOUT_MS:-200}
+      TEYVAT_REDIS_TTL_SECONDS: ${TEYVAT_REDIS_TTL_SECONDS:-86400}
     volumes:
       - session_data:/data/sessions
       # 挂载目录而非单个文件；缺失某项配置时 CLI 仍可查看本地历史。
@@ -22,7 +25,7 @@ services:
 
   postgres:
     image: postgres:17-bookworm@sha256:639ab7ceb90e13123085b741fb31ef493fba25463002f6da665352e7b534b652
-    profiles: [v2]
+    profiles: [v2, v3]
     networks: [backend]
     environment:
       POSTGRES_DB: teyvatnotes
@@ -39,7 +42,7 @@ services:
 
   chromadb:
     image: chromadb/chroma:1.5.5@sha256:0771874eaffc80fb4a66ba4de41a8fadf0447240b08d92353450e26ee43c9355
-    profiles: [v2]
+    profiles: [v2, v3]
     networks: [backend]
     volumes:
       - chroma_data:/data
@@ -59,7 +62,7 @@ services:
 
   ollama:
     image: ollama/ollama:0.13.5@sha256:2c9595c555fd70a28363489ac03bd5bf9e7c5bdf2890373c3a830ffd7252ce6d
-    profiles: [v2]
+    profiles: [v2, v3]
     networks: [backend, model_download]
     volumes:
       - ollama_models:/root/.ollama
@@ -68,6 +71,18 @@ services:
       interval: 4s
       timeout: 3s
       retries: 20
+
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    profiles: [v3]
+    networks: [backend]
+    tmpfs: [/data]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
 
 volumes:
   imports:

@@ -143,7 +143,12 @@ export class Clarification {
 				}
 				return notice(readyText);
 			}
-			return this.fresh(line, history);
+			const last = history.turns.at(-1);
+			return this.fresh(
+				line,
+				history,
+				last?.outcome.status === "answered" ? last.context?.topic : undefined,
+			);
 		}
 
 		if (pending.versionReference === "offer" && pending.scope && this.terms) {
@@ -333,9 +338,13 @@ export class Clarification {
 		return undefined; // 失败或中断不清除已确认的上下文。
 	}
 
-	private fresh(prompt: string, history: SessionHistory): DialogueTurn {
+	private fresh(
+		prompt: string,
+		history: SessionHistory,
+		topic?: import("../domain/query-scope.js").TeamTopic,
+	): DialogueTurn {
 		if (!this.terms) return { kind: "run", prompt };
-		const draft = parseQuestion(prompt, this.terms);
+		const draft = parseQuestion(prompt, this.terms, topic);
 		const player = playerFrom(history);
 		const next = this.evaluate(prompt, draft, player);
 		// 用户明说的持有事实可跨轮；“本轮不用”不是库存变更。

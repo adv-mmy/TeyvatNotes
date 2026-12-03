@@ -41,6 +41,26 @@ function integer(
 export const maxConfiguredContextTokens = 128_000;
 export const maxConfiguredOutputTokens = 16_384;
 
+export function readCacheConfig(env: NodeJS.ProcessEnv) {
+	if (!env.TEYVAT_REDIS_URL) return undefined;
+	const url = new URL(env.TEYVAT_REDIS_URL);
+	if (
+		!["redis:", "rediss:"].includes(url.protocol) ||
+		!url.hostname ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash ||
+		!/^(?:\/\d*)?$/.test(url.pathname)
+	)
+		throw new Error("Redis 地址无效");
+	return {
+		url: url.href,
+		timeoutMs: integer(env, "TEYVAT_REDIS_TIMEOUT_MS", 200, 1, 5_000),
+		ttlSeconds: integer(env, "TEYVAT_REDIS_TTL_SECONDS", 86_400, 1, 2_592_000),
+	};
+}
+
 export async function readWebConfig(env: NodeJS.ProcessEnv) {
 	const specifiedPath = env.TEYVAT_SOURCE_POLICY_FILE;
 	const path = specifiedPath ?? "/run/secrets/source_policy.json";

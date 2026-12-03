@@ -12,6 +12,12 @@ TeyvatNotes 是一个《原神》攻略问答项目，旨在帮助玩家根据�
 - 本机专用配置目录默认是 `secrets/`。启动攻略库前写入 `postgres_password`；问答还需写入 `model_api_key`，并按下文配置 BWIKI 来源许可。不提交这些文件。若把配置放在仓库外的专用目录，将 `TEYVAT_CONFIG_DIR` 设为该目录。
 - 本地开发还需 Node.js >=24.15.0 <25。
 
+原生 Linux 部署时，CLI 以非 root 的 `node` 用户运行（发布镜像 UID／GID 为 `1000:1000`）。该用户须能进入配置目录、读取所需文件，但无需写权限。若配置归 root 管理，可让目录及配置文件的属组为 `1000`，目录设为 `0750`、文件设为 `0640`；`root:root` 的 `0700` 目录不可用。不要为此开放其他用户的读取权限。可从同一容器核对，不打印密钥：
+
+```bash
+docker compose run --rm --no-deps --entrypoint sh teyvatnotes -ec 'id; test -x /run/secrets; for f in postgres_password model_api_key source_policy.json; do test -r "/run/secrets/$f" || { echo "不可读取：$f"; exit 1; }; done'
+```
+
 首次使用或更新源码后，在项目目录构建 CLI 镜像：
 
 ```bash
