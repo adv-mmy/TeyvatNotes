@@ -41,6 +41,24 @@ function integer(
 export const maxConfiguredContextTokens = 128_000;
 export const maxConfiguredOutputTokens = 16_384;
 
+/** 配置只允许项目登记的名称，不解释路径、模块地址或命令。 */
+export function readEnabledExtensions(
+	env: NodeJS.ProcessEnv,
+): readonly string[] {
+	const raw = env.TEYVAT_ENABLED_EXTENSIONS?.trim();
+	if (!raw) return [];
+	const names = raw.split(",").map((name) => name.trim());
+	if (
+		names.length > 8 ||
+		new Set(names).size !== names.length ||
+		names.some(
+			(name) => name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(name),
+		)
+	)
+		throw new Error("EXTENSION_CONFIGURATION_INVALID");
+	return names;
+}
+
 export function readCacheConfig(env: NodeJS.ProcessEnv) {
 	if (!env.TEYVAT_REDIS_URL) return undefined;
 	const url = new URL(env.TEYVAT_REDIS_URL);

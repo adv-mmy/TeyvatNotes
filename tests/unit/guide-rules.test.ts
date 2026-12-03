@@ -133,6 +133,76 @@ function pagedRetrieval(
 	};
 }
 
+test("配队 Skill 按名称进入现有工具预算，正文不进入提示或证据", async () => {
+	const { retrieval, keywordCursors } = pagedRetrieval("keyword");
+	const signal = new AbortController().signal;
+	const budget = new TurnBudget(readConfig({}).limits, signal);
+	const context = { turnId: "t", scope, budget };
+	const inactive = createGuideTools(retrieval)(context);
+	assert.ok(
+		!inactive.definitions.some((tool) => tool.name === "load_guide_skill"),
+	);
+	inactive.close();
+	const content = "只在调用后回送的受控配队指导。";
+	const skill = {
+		name: "team-building",
+		description: "配队指导",
+		revision: "test-revision",
+		content,
+	};
+	const active = createGuideTools(retrieval, undefined, undefined, [skill])(
+		context,
+	);
+	const exec = (id: string, name: string, args: Record<string, string>) =>
+		active.executeBatch({
+			signal,
+			rejected: [],
+			calls: [{ id, name, arguments: args }],
+		});
+	try {
+		assert.match(
+			active.definitions.find((tool) => tool.name === "load_guide_skill")
+				?.description ?? "",
+			/team-building/u,
+		);
+		assert.doesNotMatch(JSON.stringify(active.definitions), /只在调用后回送/u);
+		assert.doesNotMatch(active.answerInstructions ?? "", /只在调用后回送/u);
+		for (const name of ["../other", "unapproved"]) {
+			assert.deepEqual(await exec(name, "load_guide_skill", { name }), [
+				{ id: name, ok: false, code: "TOOL_NOT_ALLOWED" },
+			]);
+			active.confirmDelivery([name]);
+		}
+		assert.deepEqual(
+			await exec("skill", "load_guide_skill", { name: "team-building" }),
+			[
+				{
+					id: "skill",
+					ok: true,
+					content: {
+						kind: "guide_instruction",
+						name: skill.name,
+						revision: skill.revision,
+						content,
+					},
+				},
+			],
+		);
+		active.confirmDelivery(["skill"]);
+		assert.deepEqual(
+			await exec("again", "load_guide_skill", { name: "team-building" }),
+			[{ id: "again", ok: false, code: "TOOL_NOT_ALLOWED" }],
+		);
+		active.confirmDelivery(["again"]);
+		assert.equal(budget.summary().toolCalls, 1);
+		assert.equal(active.evidenceView().citations.size, 0);
+		assert.equal(keywordCursors.length, 0);
+	} finally {
+		active.close();
+		budget.close();
+	}
+});
+
 for (const lane of ["keyword", "vector"] as const) {
 	test(`${lane} 首次已有合格候选但未达到目标数时继续检索`, async () => {
 		const { retrieval, keywordCursors, vectorLimits } = pagedRetrieval(lane);

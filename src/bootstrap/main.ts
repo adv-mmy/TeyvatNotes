@@ -6,7 +6,10 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { ChromaVectorIndex } from "../adapters/chroma/vector-index.js";
 import { OllamaEmbedder } from "../adapters/ollama/embedder.js";
-import { createResponsesRuntime } from "../adapters/pi/runtime.js";
+import {
+	createResponsesRuntime,
+	readGuideSkills,
+} from "../adapters/pi/runtime.js";
 import { PiSessionStore } from "../adapters/pi/session-store.js";
 import { PostgreSqlGuideRepository } from "../adapters/postgres/guide-repository.js";
 import { migrate } from "../adapters/postgres/migrate.js";
@@ -27,13 +30,19 @@ import {
 	prepareGuide,
 	webSupplement,
 } from "../application/ingest-guide.js";
-import type { AgentRuntime } from "../application/ports/agent.js";
+import {
+	type AgentRuntime,
+	type JsonObject,
+	type JsonValue,
+	observeSafely,
+	type ToolDefinition,
+} from "../application/ports/agent.js";
 import type { GuideData } from "../application/ports/guide-data.js";
 import {
 	GuideRetrieval,
 	type RetrievalLimits,
 } from "../application/retrieve-guides.js";
-import { RunTurn } from "../application/run-turn.js";
+import { RunTurn, type TurnActivity } from "../application/run-turn.js";
 import {
 	maintenanceMessage,
 	parseMaintenance,
@@ -46,6 +55,7 @@ import {
 	readCacheConfig,
 	readConfig,
 	readDatabaseConfig,
+	readEnabledExtensions,
 	readGuideStorageConfig,
 	readTerminology,
 	readWebConfig,
@@ -72,10 +82,66 @@ type QuestionRuntimeFactory = (context: {
 	)
 >;
 
+type ExtensionObserver = (event: TurnActivity) => void;
+
+/** 由宿主代码显式登记，不能由配置指定文件或由模型加载。 */
+export interface TrustedCliExtension {
+	readonly name: string;
+	readonly mode: "guide" | "general";
+	activate(): {
+		readonly tools: readonly {
+			readonly definition: ToolDefinition;
+			authorize(args: JsonObject): boolean;
+			execute(args: JsonObject, signal: AbortSignal): Promise<JsonValue>;
+		}[];
+		readonly observe?: ExtensionObserver;
+	};
+}
+
+function assembleTrustedExtensions(
+	env: NodeJS.ProcessEnv,
+	catalog: readonly TrustedCliExtension[],
+	mode: TrustedCliExtension["mode"],
+	reserved: readonly TurnTool[],
+): { tools: readonly TurnTool[]; observers: readonly ExtensionObserver[] } {
+	const names = readEnabledExtensions(env);
+	const selected = names.map((name) => {
+		const matching = catalog.filter((entry) => entry.name === name);
+		if (matching.length !== 1) throw new Error("EXTENSION_NOT_REGISTERED");
+		return matching[0];
+	});
+	const occupied = new Set(reserved.map(({ definition }) => definition.name));
+	const tools: TurnTool[] = [];
+	const observers: ExtensionObserver[] = [];
+	for (const plugin of selected) {
+		if (!plugin || plugin.mode !== mode) continue;
+		const { tools: exposed, observe } = plugin.activate();
+		for (const tool of exposed) {
+			const { name } = tool.definition;
+			// 扩展名称空间不与攻略工具、Skill 工具或 Pi 内建工具重叠。
+			if (!/^ext_[a-z0-9_]{1,59}$/u.test(name) || occupied.has(name))
+				throw new Error("EXTENSION_TOOL_CONFLICT");
+			occupied.add(name);
+			tools.push({
+				definition: { ...tool.definition, registration: "trusted_extension" },
+				authorize: (call) => tool.authorize(call.arguments) === true,
+				async execute(call, signal) {
+					signal.throwIfAborted();
+					// 不接受扩展写入证据登记簿、补查状态或资料缺口。
+					return { content: await tool.execute(call.arguments, signal) };
+				},
+			});
+		}
+		if (observe) observers.push(observe);
+	}
+	return { tools, observers };
+}
+
 export async function startCli(
 	env: NodeJS.ProcessEnv = process.env,
 	createQuestionRuntime?: QuestionRuntimeFactory,
 	io: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream } = {},
+	trustedExtensions: readonly TrustedCliExtension[] = [],
 ) {
 	const config = readConfig(env);
 	const cwd = process.cwd();
@@ -165,6 +231,53 @@ export async function startCli(
 					? (questions.terminology ?? (await readTerminology()))
 					: undefined;
 			const refresh = loadSupplement;
+			let extensions: ReturnType<typeof assembleTrustedExtensions> = {
+				tools: [],
+				observers: [],
+			};
+			try {
+				extensions = assembleTrustedExtensions(
+					env,
+					trustedExtensions,
+					questions.mode,
+					"tools" in questions ? questions.tools : [],
+				);
+			} catch (error) {
+				const code =
+					error instanceof Error &&
+					[
+						"EXTENSION_CONFIGURATION_INVALID",
+						"EXTENSION_NOT_REGISTERED",
+						"EXTENSION_TOOL_CONFLICT",
+					].includes(error.message)
+						? error.message
+						: "EXTENSION_LOAD_FAILED";
+				process.stderr.write(`${code}：可信扩展未启用，继续正常问答。\n`);
+			}
+			const { tools: extensionTools, observers } = extensions;
+			const diagnostics = env.TEYVAT_EVENT_DIAGNOSTICS === "1";
+			const reportActivity: ExtensionObserver | undefined =
+				diagnostics || observers.length
+					? (event) => {
+							if (diagnostics)
+								process.stderr.write(
+									`${JSON.stringify({ activity: event })}\n`,
+								);
+							for (const observe of observers)
+								observeSafely(observe, { ...event });
+						}
+					: undefined;
+			const skills =
+				"data" in questions
+					? await readGuideSkills(
+							new URL("../../../resources/skills/", import.meta.url),
+							["team-building"],
+							(errorCode) =>
+								process.stderr.write(
+									`${errorCode}：配队指导未加载，继续正常问答。\n`,
+								),
+						)
+					: [];
 			const toolEnvironment =
 				"data" in questions
 					? (() => {
@@ -180,10 +293,18 @@ export async function startCli(
 											retrieval,
 											await refresh(turn.budget.signal),
 											refresh,
+											skills,
+											extensionTools,
 										)(turn)
-								: createGuideTools(retrieval, questions.supplement);
+								: createGuideTools(
+										retrieval,
+										questions.supplement,
+										undefined,
+										skills,
+										extensionTools,
+									);
 						})()
-					: registeredTurnTools(questions.tools);
+					: registeredTurnTools([...questions.tools, ...extensionTools]);
 			availability = {
 				kind: "ready",
 				turn: new RunTurn(
@@ -197,6 +318,7 @@ export async function startCli(
 					new Clarification(terms, config.currentGameVersion),
 					terms,
 					cache,
+					reportActivity,
 				),
 			};
 		}

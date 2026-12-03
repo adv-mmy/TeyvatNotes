@@ -16,7 +16,12 @@ import {
 	type TurnToolEnvironmentFactory,
 	TurnToolError,
 } from "./guide-tools.js";
-import type { AgentRunHost, AgentRuntime } from "./ports/agent.js";
+import {
+	type AgentActivity,
+	type AgentRunHost,
+	type AgentRuntime,
+	observeSafely,
+} from "./ports/agent.js";
 import type { ContextCache } from "./ports/context-cache.js";
 import type {
 	CitationSnapshot,
@@ -29,6 +34,19 @@ import { TurnBudget, type TurnLimits } from "./turn-budget.js";
 export interface TurnInput extends DialogueTurn {
 	readonly onProgress?: (stage: "model" | "tool") => void;
 }
+
+export type TurnActivity = {
+	readonly sessionId: string;
+	readonly turnId: string;
+} & (
+	| AgentActivity
+	| { readonly type: "turn_started" }
+	| {
+			readonly type: "turn_finished";
+			readonly status: TurnOutcome["status"];
+			readonly elapsedMs: number;
+	  }
+);
 
 type TurnProposal = TurnOutcome & {
 	readonly validationDetail?: GuideValidationDetail;
@@ -176,6 +194,7 @@ export class RunTurn {
 		private readonly clarification = new Clarification(),
 		private readonly terminology: readonly TerminologyEntry[] = [],
 		private readonly cache?: ContextCache,
+		private readonly observe?: (event: TurnActivity) => void,
 	) {}
 
 	pendingClarification(session: WritableSession) {
@@ -212,6 +231,11 @@ export class RunTurn {
 		const started = performance.now();
 		try {
 			const turnId = await session.begin(input.prompt);
+			observeSafely(this.observe, {
+				type: "turn_started",
+				sessionId: session.sessionId,
+				turnId,
+			});
 			let recorded: TurnOutcome = { status: "failed", code: "SESSION_FAILED" };
 			let validationDetail: GuideValidationDetail | undefined;
 			let validationPath: GuideValidationPath | undefined;
@@ -279,6 +303,14 @@ export class RunTurn {
 				}
 				return committed;
 			} finally {
+				const elapsedMs = Math.round(performance.now() - started);
+				observeSafely(this.observe, {
+					type: "turn_finished",
+					sessionId: session.sessionId,
+					turnId,
+					status: recorded.status,
+					elapsedMs,
+				});
 				this.diagnose({
 					...budget.summary(),
 					sessionId: session.sessionId,
@@ -287,7 +319,7 @@ export class RunTurn {
 					...(recorded.status === "failed" ? { errorCode: recorded.code } : {}),
 					...(validationDetail ? { validationDetail } : {}),
 					...(validationPath ? { validationPath } : {}),
-					elapsedMs: Math.round(performance.now() - started),
+					elapsedMs,
 					...(context.cacheStatus ? { contextCache: context.cacheStatus } : {}),
 				});
 			}
@@ -315,6 +347,16 @@ export class RunTurn {
 			});
 			environment = tools;
 			const host: AgentRunHost = {
+				...(this.observe
+					? {
+							observeActivity: (event: AgentActivity) =>
+								observeSafely(this.observe, {
+									...event,
+									sessionId: session.sessionId,
+									turnId,
+								}),
+						}
+					: {}),
 				prepareModelRequest: async (draft) => {
 					if (terminal === "BUDGET_EXHAUSTED")
 						return { allowed: false, code: terminal };

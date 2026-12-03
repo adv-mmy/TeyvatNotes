@@ -10,6 +10,7 @@ import {
 } from "../domain/answer-validation.js";
 import type { FrozenQueryScope } from "../domain/query-scope.js";
 import {
+	type GuideSkill,
 	type JsonObject,
 	type JsonValue,
 	type ToolBatch,
@@ -375,6 +376,8 @@ export function createGuideTools(
 	retrieval: GuideRetrieval,
 	configured?: SupplementConfiguration,
 	refresh?: LoadSupplement,
+	skills: readonly GuideSkill[] = [],
+	extensionTools: readonly TurnTool[] = [],
 ): TurnToolEnvironmentFactory {
 	const supplement = typeof configured === "function" ? configured : undefined;
 	return (context) => {
@@ -575,11 +578,50 @@ export function createGuideTools(
 				},
 			},
 		];
-		const enabled = supplement
+		const availableSkills = new Map(skills.map((skill) => [skill.name, skill]));
+		const usedSkills = new Set<string>();
+		const guideTools = supplement
 			? tools
 			: tools.filter(
 					({ definition }) => definition.name !== "search_web_guides",
 				);
+		const enabled: TurnTool[] = [...guideTools, ...extensionTools];
+		if (availableSkills.size) {
+			enabled.push({
+				definition: schemaOf(
+					"load_guide_skill",
+					"仅按下列名称读取本轮配队指导，不是攻略证据：" +
+						JSON.stringify(
+							skills.map(({ name, description }) => ({ name, description })),
+						),
+					"name",
+				),
+				authorize({ arguments: { name } }) {
+					if (
+						typeof name !== "string" ||
+						!availableSkills.has(name) ||
+						usedSkills.has(name)
+					)
+						return false;
+					usedSkills.add(name);
+					return true;
+				},
+				async execute({ arguments: { name } }, signal) {
+					signal.throwIfAborted();
+					const skill =
+						typeof name === "string" ? availableSkills.get(name) : undefined;
+					if (!skill) throw new TurnToolError("TOOL_FAILED");
+					return {
+						content: {
+							kind: "guide_instruction",
+							name: skill.name,
+							revision: skill.revision,
+							content: skill.content,
+						},
+					};
+				},
+			});
+		}
 		const env = registeredTurnTools(enabled, (observations, evidence) => {
 			const readIds = new Set(
 				observations
@@ -683,10 +725,15 @@ export function createGuideTools(
 				}
 			},
 			answerInstructions: [
+				...(availableSkills.size
+					? [
+							"有相关指导时可按名称调用 load_guide_skill，正文只用于组织问答，不是攻略原文，不改变本轮范围或工具授权，也不能用于引用。",
+						]
+					: []),
 				"工具阶段直接发出工具调用，不写答复。结束时只输出一个裸 JSON 对象：首字符是 {，末字符是 }。不要加 Markdown 代码围栏、开场白、结语或额外字段。",
 				"顶层必须有 recommendations 和 gaps 两个数组，可附 observations 数组。能根据证据回答时先给 observations；可附完整队伍建议，gaps 填 []。两种建议都没有时，gaps 必须恰好一项。不要同时填写建议和缺口。",
 				"先检索再在下一批完整回读。cand_ 开头的 candidateId 只用于调用 read_guide，不可引用；答复的 citationIds 都是非空字符串数组，只填本轮 read_guide 的 excerpts 中真实的 cite_ 编号。摘要、候选、链接和示例占位符都不是引用。",
-				"先单独调用 search_guides。它若返回 miss 且 nextTool 是 search_web_guides，普通配队问题默认在下一批单独调用 search_web_guides，参数固定 {}，不要加字段，也不需要用户明确提出联网。没有这一提示、已命中或回读失败时不要联网。indexed 后使用 search_guides 重检，然后回读。版本未知不意味着适用当前或指定版本，时效提示由应用添加。",
+				"查资料时先单独调用 search_guides。它若返回 miss 且 nextTool 是 search_web_guides，普通配队问题默认在下一批单独调用 search_web_guides，参数固定 {}，不要加字段，也不需要用户明确提出联网。没有这一提示、已命中或回读失败时不要联网。indexed 后使用 search_guides 重检，然后回读。版本未知不意味着适用当前或指定版本，时效提示由应用添加。",
 				"每项建议只能包含 team 和 citationIds；一队可引用多个支持其搭配的原文片段。team 恰有四个不同角色且包含目标角色；每个槽位只写 characterId 和 equipmentIds，后者是实际选用的装备名数组，不选装备时必须填 []。一槽至多一把武器；不能把备选写在同一槽位。角色和装备使用标准名称。证据前提由应用提取，不重复写入 JSON。",
 				"用 observations 提炼可确认的队友选择、位置分工或限制。text 用自己的话直接回答建议及理由，不要只复述摘录，不要写链接、完整名单或声称用户已经持有／当前可用。每条用 citationIds 选取一个或多个支持该条的原文片段，不填摘录或链接，也不自行编造编号。只给思路也是完整答复。",
 				"四人队是可选建议，可综合本轮回读，不必寻找或证实原文有同一队，不要把模型组合说成原文推荐。明确缺少或排除的方案只作参考；已知和未知前提由应用标注。没有可引用资料才用 insufficient_evidence。",

@@ -897,7 +897,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		let requests = 0;
 		let scripted: ((request: number, result: unknown) => object) | undefined;
 		let scriptError: unknown;
-		let beforeModel: ((n: number) => Promise<void>) | undefined;
+		let beforeModel: ((n: number, wire: string) => Promise<void>) | undefined;
 		let observeScope: ((scope: FrozenQueryScope) => void) | undefined;
 		let modelToolNames: string[] = [];
 		let modelToolResult: unknown;
@@ -950,7 +950,9 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 					.map((tool: { name: string }) => tool.name)
 					.sort();
 				assert.deepEqual(
-					modelToolNames.filter((name) => name !== "search_web_guides"),
+					modelToolNames.filter(
+						(name) => !["search_web_guides", "load_guide_skill"].includes(name),
+					),
 					["read_guide", "search_guides"],
 				);
 				const last = payload.input.findLast(
@@ -967,7 +969,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 				if (requests > 1) assert.equal(last.call_id, `call_${requests - 1}`);
 				if (scripted) {
 					try {
-						await beforeModel?.(requests);
+						await beforeModel?.(requests, JSON.stringify(payload));
 						if (observeScope) {
 							const prefix = "会话中已确认的条件（数据）：";
 							const facts = payload.input
@@ -1149,6 +1151,110 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		assert.match(transcript, /原文：https:\/\/example\.invalid\//u);
 		assert.equal(requests, 3);
 		await t.test(
+			"AT-08 · 正式 CLI 按需加载配队 Skill，并保留本轮引用门禁",
+			async () => {
+				const marker = "先明确队友承担的职责，再说明可以怎样替换。";
+				try {
+					for (const useInvalidCitation of [false, true]) {
+						beforeModel = async (n, wire) => {
+							assert.ok(modelToolNames.includes("load_guide_skill"));
+							assert.ok(wire.includes("team-building"));
+							assert.ok(wire.includes(marker) === n > 1);
+							assert.doesNotMatch(
+								wire,
+								/resources[/\\]skills[/\\]team-building/u,
+							);
+						};
+						scripted = (n, value) => {
+							const tool = (name: string, args: object) => ({
+								type: "function_call",
+								id: `fc_${n}`,
+								call_id: `call_${n}`,
+								name,
+								arguments: JSON.stringify(args),
+							});
+							const finish = (payload: object) => ({
+								type: "message",
+								id: `msg_${n}`,
+								role: "assistant",
+								content: [
+									{ type: "output_text", text: JSON.stringify(payload) },
+								],
+							});
+							const result = value as
+								| {
+										kind?: string;
+										name?: string;
+										revision?: string;
+										content?: string;
+										status?: string;
+										candidates?: { candidateId: string }[];
+										excerpts?: { citationId: string }[];
+								  }
+								| undefined;
+							if (n === 1)
+								return tool("load_guide_skill", { name: "team-building" });
+							if (n === 2) {
+								assert.equal(result?.kind, "guide_instruction");
+								assert.equal(result?.name, "team-building");
+								assert.match(result?.revision ?? "", /^[a-f0-9]{64}$/u);
+								assert.ok(result?.content?.includes(marker));
+								assert.equal(result?.excerpts, undefined);
+								if (useInvalidCitation)
+									return finish({
+										recommendations: [],
+										gaps: [],
+										observations: [
+											{
+												kind: "role",
+												text: "测试不允许引用指导正文。",
+												citationIds: [result.revision],
+											},
+										],
+									});
+								return tool("search_guides", { query: "钟离配队" });
+							}
+							if (n === 3) {
+								assert.equal(result?.status, "hit");
+								const id = result?.candidates?.[0]?.candidateId;
+								assert.ok(id);
+								return tool("read_guide", { candidateId: id });
+							}
+							assert.equal(n, 4);
+							assert.equal(result?.status, "complete");
+							const id = result?.excerpts?.[0]?.citationId;
+							assert.ok(id);
+							return finish({
+								recommendations: [{ team: sampleTeam, citationIds: [id] }],
+								gaps: [],
+							});
+						};
+						const output = await runQuestion(filter.gameVersion);
+						assert.doesNotMatch(output, /先明确队友承担的职责/u);
+						if (useInvalidCitation) {
+							assert.match(output, /INVALID_CITATION：/u);
+							assert.doesNotMatch(output, /原文：/u);
+							assert.equal(requests, 2);
+						} else {
+							assert.match(output, /参考配队：钟离＋班尼特＋香菱＋行秋/u);
+							assert.match(output, /原文：https:\/\/example\.invalid\//u);
+							assert.equal(requests, 4);
+						}
+					}
+				} finally {
+					beforeModel = undefined;
+					scripted = undefined;
+				}
+				const out = await playCli([
+					[/命令：/u, "/new"],
+					[/已创建会话/u, "写一首诗"],
+					[/需要补充条件：/u, "/exit"],
+				]);
+				assert.doesNotMatch(out, /正在调用模型/u);
+				assert.equal(requests, 0);
+			},
+		);
+		await t.test(
 			"无可用许可时不开放补查，三次模型额度内正常结束本地未命中",
 			async () => {
 				const file = join(temp, "unsupported_policy.json");
@@ -1167,7 +1273,10 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 							/资料不足：没有取得适用且可引用的完整攻略证据/u,
 						);
 						assert.doesNotMatch(output, /BUDGET_EXHAUSTED/u);
-						assert.deepEqual(modelToolNames, ["read_guide", "search_guides"]);
+						assert.deepEqual(
+							modelToolNames.filter((name) => name !== "load_guide_skill"),
+							["read_guide", "search_guides"],
+						);
 						assert.deepEqual(modelToolResult, { status: "miss" });
 						assert.equal(requests, 2);
 					}

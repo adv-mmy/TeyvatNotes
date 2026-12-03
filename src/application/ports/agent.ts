@@ -11,6 +11,16 @@ export interface ToolDefinition {
 	readonly name: string;
 	readonly description: string;
 	readonly parameters: JsonObject;
+	/** 只由应用装配指定；不改变工具授权或执行路径。 */
+	readonly registration?: "trusted_extension";
+}
+
+/** 已由受控资源装配确认的指导；不包含路径，也不授予工具或证据权限。 */
+export interface GuideSkill {
+	readonly name: string;
+	readonly description: string;
+	readonly revision: string;
+	readonly content: string;
 }
 
 export interface ToolCall {
@@ -113,12 +123,39 @@ export type AgentRunResult =
 	| { readonly status: "cancelled" }
 	| { readonly status: "failed"; readonly code: AgentRunError };
 
+/** 只向订阅方传递投影后的活动事件，不传原生 Pi 消息或工具参数。 */
+export type AgentActivity =
+	| { readonly type: "agent_started" | "agent_ended" }
+	| { readonly type: "model_started"; readonly phase: "answer" | "compaction" }
+	| {
+			readonly type: "model_finished";
+			readonly phase: "answer" | "compaction";
+			readonly elapsedMs: number;
+			readonly status: "completed" | "failed" | "aborted";
+	  }
+	| {
+			readonly type: "tool_result_prepared";
+			readonly tool: string;
+			readonly ok: boolean;
+	  };
+
+/** 观察者不能改变本轮结果，也不必等待异步观察者完成。 */
+export function observeSafely<T>(
+	observe: ((event: T) => void) | undefined,
+	event: T,
+): void {
+	try {
+		if (observe) void Promise.resolve(observe(event)).catch(() => {});
+	} catch {}
+}
+
 export interface AgentRunHost {
 	prepareModelRequest(draft: ModelRequestDraft): Promise<PreparedModelRequest>;
 	executeToolBatch(batch: ToolBatch): Promise<readonly ToolResult[]>;
 	/** 运行时确认该批结果已进入循环上下文后、下一次请求检查前通知应用。 */
 	toolResultsDelivered?(callIds: readonly string[]): void;
 	recordModelUsage?(tokens: number): void;
+	observeActivity?(event: AgentActivity): void;
 }
 
 /** 同时中止实际操作和对它的等待，避免非正常传输阻塞 Pi 的停止。 */

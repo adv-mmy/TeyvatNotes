@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, sep } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	type Api,
@@ -17,6 +22,7 @@ import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	createResponsesRuntime,
 	PiAgentRuntime,
+	readGuideSkills,
 } from "../../src/adapters/pi/runtime.js";
 import { RedisContextCache } from "../../src/adapters/redis/context-cache.js";
 import { BuildContext } from "../../src/application/build-context.js";
@@ -35,9 +41,13 @@ import type {
 	SessionHistory,
 	WritableSession,
 } from "../../src/application/ports/session.js";
-import { RunTurn } from "../../src/application/run-turn.js";
+import { RunTurn, type TurnActivity } from "../../src/application/run-turn.js";
 import { TurnBudget } from "../../src/application/turn-budget.js";
 import { readCacheConfig, readConfig } from "../../src/bootstrap/config.js";
+import {
+	startCli,
+	type TrustedCliExtension,
+} from "../../src/bootstrap/main.js";
 
 const tools = ["probe", "read_candidate", "report_gap"].map(
 	(name): ToolDefinition => ({
@@ -51,6 +61,58 @@ const tools = ["probe", "read_candidate", "report_gap"].map(
 		},
 	}),
 );
+
+test("Pi Skill 只读取受控清单，错误和名称冲突不发给模型", async (t) => {
+	const parent = await realpath(tmpdir());
+	const root = await mkdtemp(join(parent, "tn-skill-registry-"));
+	t.after(async () => {
+		const target = await realpath(root);
+		assert.equal(dirname(target), parent);
+		assert.match(basename(target), /^tn-skill-registry-[a-z0-9]+$/iu);
+		await rm(target, { recursive: true });
+	});
+	const put = async (dir: string, raw: string) => {
+		await mkdir(join(root, dir));
+		await writeFile(join(root, dir, "SKILL.md"), raw, "utf8");
+	};
+	const valid =
+		"---\nname: team-building\ndescription: 指导整理配队思路\n---\n这是一段受控的配队指导。\n";
+	await put("team-building", valid);
+	await put("collision", valid);
+	await put("malformed", "---\nname: '[PRIVATE]'\n---\n不应进入诊断");
+	await put(
+		"unapproved",
+		"---\nname: unapproved\ndescription: 不在清单\n---\n不应加载",
+	);
+	await put(
+		"disabled",
+		"---\nname: disabled\ndescription: 显式禁用\ndisable-model-invocation: true\n---\n不应加载",
+	);
+	const notes: string[] = [];
+	const rootUrl = pathToFileURL(root + sep);
+	const found = await readGuideSkills(
+		rootUrl,
+		["team-building", "malformed", "disabled", "missing", "../outside"],
+		(code) => notes.push(code),
+	);
+	assert.equal(found.length, 1);
+	assert.equal(found[0]?.name, "team-building");
+	assert.equal(found[0]?.content, "这是一段受控的配队指导。");
+	assert.match(found[0]?.revision ?? "", /^[a-f0-9]{64}$/u);
+	assert.deepEqual(notes, [
+		"SKILL_FORMAT_INVALID",
+		"SKILL_LOAD_FAILED",
+		"SKILL_LOAD_FAILED",
+	]);
+	notes.length = 0;
+	assert.deepEqual(
+		await readGuideSkills(rootUrl, ["team-building", "collision"], (code) =>
+			notes.push(code),
+		),
+		[],
+	);
+	assert.deepEqual(notes, ["SKILL_NAME_CONFLICT"]);
+});
 
 const ask = { prompt: "确认两步工具循环", tools };
 const freshSignal = () => new AbortController().signal;
@@ -171,6 +233,288 @@ function assertDeclaredTools(context: TranscriptContext) {
 		tools.map((tool) => tool.name).sort(),
 	);
 }
+
+test("Pi 扩展登记的工具仍走应用门禁；事件可关联且不传原始内容", async () => {
+	const sessionId = randomUUID();
+	const turnId = randomUUID();
+	const secret = "protected-turn-input-test";
+	const privateResult = "protected-tool-output-test";
+	const activity: TurnActivity[] = [];
+	let requests = 0;
+	let executed = 0;
+	const runtime = await setup((model, context) => {
+		requests++;
+		const declared = context.messages.flatMap((message) =>
+			message.role === "system"
+				? (message.toolsAdded ?? []).map((tool) => tool.name)
+				: [],
+		);
+		assert.deepEqual([...new Set(declared)], ["approved_extension_probe"]);
+		if (requests === 1)
+			return answer(model, [
+				use("sdk_ext_allowed", "approved_extension_probe", secret),
+				use("sdk_rejected", "unregistered_extension_probe", secret),
+			]);
+		const results = delivered(context);
+		assert.deepEqual(
+			results.map(({ toolCallId, isError }) => [toolCallId, isError]),
+			[
+				["sdk_ext_allowed", false],
+				["sdk_rejected", true],
+			],
+		);
+		assert.match(content(results[0]) ?? "", new RegExp(privateResult));
+		return answer(
+			model,
+			say(
+				JSON.stringify({ status: "needs_clarification", text: "请确认条件。" }),
+			),
+		);
+	});
+	const base = tools[0];
+	assert.ok(base);
+	const useCase = new RunTurn(
+		runtime,
+		readConfig({}).limits,
+		registeredTurnTools([
+			{
+				definition: {
+					...base,
+					name: "approved_extension_probe",
+					registration: "trusted_extension",
+				},
+				authorize(call) {
+					return call.arguments.value === secret;
+				},
+				async execute() {
+					executed++;
+					return { content: { value: privateResult } };
+				},
+			},
+		]),
+		undefined,
+		undefined,
+		[],
+		undefined,
+		(event) => {
+			activity.push(event);
+			if (event.type === "model_started")
+				throw new Error("观察者故障不得阻止模型");
+		},
+	);
+	const result = await useCase.runTurn(
+		{
+			sessionId,
+			begin: async () => turnId,
+			history: () => ({ sessionId, conditions: { value: secret }, turns: [] }),
+			async commit(verified) {
+				return { turnId, prompt: secret, outcome: verified.outcome };
+			},
+			async close() {},
+			async abandonClarification() {
+				assert.fail();
+			},
+			async appendConfirmedConditions() {
+				assert.fail();
+			},
+		},
+		{ kind: "run", prompt: secret },
+		freshSignal(),
+	);
+	assert.equal(result.outcome.status, "needs_clarification");
+	assert.deepEqual([requests, executed], [2, 1]);
+	assert.equal(activity[0]?.type, "turn_started");
+	assert.equal(activity.at(-1)?.type, "turn_finished");
+	assert.ok(activity.some((event) => event.type === "agent_started"));
+	assert.ok(activity.some((event) => event.type === "agent_ended"));
+	assert.equal(
+		activity.filter((event) => event.type === "model_finished").length,
+		2,
+	);
+	assert.ok(
+		activity.some(
+			(event) =>
+				event.type === "tool_result_prepared" &&
+				event.tool === "approved_extension_probe" &&
+				event.ok,
+		),
+	);
+	assert.ok(
+		activity.every(
+			(event) => event.sessionId === sessionId && event.turnId === turnId,
+		),
+	);
+	assert.doesNotMatch(
+		JSON.stringify(activity),
+		/protected-|sdk_rejected|unregistered_extension_probe/u,
+	);
+});
+
+test("正式 CLI 仅在显式启用后激活可信插件；重新禁用后工具和监听均停止", {
+	skip: process.platform !== "linux",
+}, async (t) => {
+	const parent = await realpath(tmpdir());
+	const root = await mkdtemp(join(parent, "tn-cli-extension-"));
+	t.after(async () => {
+		const target = await realpath(root);
+		assert.equal(dirname(target), parent);
+		assert.match(basename(target), /^tn-cli-extension-[a-z0-9]+$/iu);
+		await rm(target, { recursive: true });
+	});
+	const base = tools[0];
+	assert.ok(base);
+	const knownName = "controlled-extension";
+	const toolName = "ext_controlled_probe";
+	const question = "private-user-question";
+	const payload = "private-tool-result";
+	const okText = "测试轮次已完成";
+	const events: TurnActivity[] = [];
+	let activations = 0;
+	let executions = 0;
+	const catalog: readonly TrustedCliExtension[] = [
+		{
+			name: knownName,
+			mode: "general",
+			activate() {
+				activations++;
+				return {
+					tools: [
+						{
+							definition: { ...base, name: toolName },
+							authorize: (args) => args.value === "allowed-value",
+							async execute() {
+								executions++;
+								return { value: payload };
+							},
+						},
+					],
+					observe: (event) => {
+						events.push(event);
+					},
+				};
+			},
+		},
+	];
+	const messages: string[] = [];
+	t.mock.method(process.stderr, "write", (line: string | Buffer) => {
+		messages.push(String(line));
+		return true;
+	});
+	for (const [configured, active, expectedDiagnostic] of [
+		[undefined, false, undefined],
+		[`${knownName},not-registered`, false, "EXTENSION_NOT_REGISTERED"],
+		["../fixture", false, "EXTENSION_CONFIGURATION_INVALID"],
+		[knownName, true, undefined],
+		["", false, undefined],
+	] as const) {
+		const count = {
+			activations,
+			executions,
+			events: events.length,
+			diagnoses: messages.length,
+		};
+		let requests = 0;
+		let traceError: unknown;
+		const runtime = await setup((model, context) => {
+			try {
+				requests++;
+				const declared = context.messages.flatMap((message) =>
+					message.role === "system"
+						? (message.toolsAdded ?? []).map((tool) => tool.name)
+						: [],
+				);
+				assert.deepEqual([...new Set(declared)], active ? [toolName] : []);
+				if (requests === 1)
+					return answer(model, [
+						use("plugin_ok", toolName, "allowed-value"),
+						use("plugin_bad", toolName, "blocked-value"),
+					]);
+				const [allowed, denied] = delivered(context);
+				assert.equal(
+					content(allowed),
+					active ? JSON.stringify({ value: payload }) : "TOOL_NOT_ALLOWED",
+				);
+				assert.equal(content(denied), "TOOL_NOT_ALLOWED");
+				return answer(
+					model,
+					say(JSON.stringify({ status: "needs_clarification", text: okText })),
+				);
+			} catch (error) {
+				traceError = error;
+				throw error;
+			}
+		});
+		let output = "";
+		let step = 0;
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		stdout.setEncoding("utf8").on("data", (chunk: string) => {
+			output += chunk;
+			if (!step && output.includes("/exit")) {
+				step = 1;
+				setImmediate(() => stdin.write("/new\n"));
+			} else if (step === 1 && output.includes("已创建会话")) {
+				step = 2;
+				setImmediate(() => stdin.write(`${question}\n`));
+			} else if (
+				step === 2 &&
+				(output.includes(okText) || /[A-Z_]{4,}：/u.test(output))
+			) {
+				step = 3;
+				setImmediate(() => stdin.end("/exit\n"));
+			}
+		});
+		const timer = setTimeout(() => stdin.end(), 5000);
+		try {
+			await startCli(
+				{
+					TEYVAT_SESSION_DIR: root,
+					...(configured === undefined
+						? {}
+						: { TEYVAT_ENABLED_EXTENSIONS: configured }),
+				},
+				async () => ({ runtime, mode: "general", tools: [] }),
+				{ input: stdin, output: stdout },
+				catalog,
+			);
+		} finally {
+			clearTimeout(timer);
+		}
+		if (traceError) throw traceError;
+		assert.ok(output.includes(okText), output);
+		assert.equal(requests, 2);
+		assert.equal(activations - count.activations, Number(active));
+		assert.equal(executions - count.executions, Number(active));
+		const emitted = events.slice(count.events);
+		const diagnosis = messages.slice(count.diagnoses);
+		if (expectedDiagnostic)
+			assert.match(diagnosis.join(""), new RegExp(expectedDiagnostic));
+		else assert.deepEqual(diagnosis, []);
+		if (active) {
+			assert.equal(emitted[0]?.type, "turn_started");
+			assert.equal(emitted.at(-1)?.type, "turn_finished");
+			assert.ok(
+				emitted.some(
+					(event) =>
+						event.type === "tool_result_prepared" &&
+						event.tool === toolName &&
+						event.ok,
+				),
+			);
+			assert.ok(
+				emitted.every(
+					(event) =>
+						event.turnId === emitted[0]?.turnId &&
+						event.sessionId === emitted[0]?.sessionId,
+				),
+			);
+			assert.doesNotMatch(
+				JSON.stringify(emitted),
+				/private-|allowed-value|blocked-value/u,
+			);
+		} else assert.deepEqual(emitted, []);
+	}
+});
 
 test("污染、不可用及跨会话缓存均不能覆盖已确认条件或成为引用", async () => {
 	const records = new Map<string, DerivedContext>();
