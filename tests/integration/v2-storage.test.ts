@@ -1720,6 +1720,134 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 			}
 			throw new Error("验收库没有空闲版本");
 		};
+		await t.test(
+			"补查索引有独立时限：成功可继续重检引用；工具或整轮超限后不发布",
+			async () => {
+				const defaults = readConfig({}).limits;
+				assert.equal(defaults.webSupplementMs, 70_000);
+				assert.equal(defaults.turnMs, 180_000);
+				assert.deepEqual(
+					[
+						defaults.toolMs,
+						defaults.modelMs,
+						defaults.searchMs,
+						defaults.fetchMs,
+					],
+					[30_000, 20_000, 8_000, 8_000],
+				);
+				for (const branch of [
+					"success",
+					"supplement_timeout",
+					"turn_timeout",
+				] as const) {
+					const version = await unusedVersion(35);
+					const page = `钟离/${randomUUID()}/攻略`;
+					const url = wikiUrl(page);
+					const body = [
+						"== 阵容搭配 ==",
+						`适用游戏版本：${version}`,
+						"目标角色：钟离",
+						"攻略类型：配队",
+						"示例阵容为钟离、班尼特、香菱、行秋。",
+					].join("\n");
+					const network: string[] = [];
+					let activeEmbedding: AbortSignal | undefined;
+					let delayed = false;
+					const pull = webSupplement({
+						...options,
+						source: new BwikiSource(async (input, init) => {
+							const params = wikiRequest(input, init);
+							if (params.get("action") === "opensearch") {
+								network.push("search");
+								return Response.json(["钟离", [page], [], [url]]);
+							}
+							const inspect = params.has("page");
+							network.push(inspect ? "inspect" : "read");
+							return fakeWikiParse(page, body, inspect);
+						}),
+						ingest: new IngestGuide(
+							repository,
+							{
+								async embed(text, embeddingId, active) {
+									if (!delayed) {
+										delayed = true;
+										activeEmbedding = active;
+										await delay(branch === "success" ? 650 : 1_800, undefined, {
+											signal: active,
+										});
+									}
+									return embeddings.embed(text, embeddingId, active);
+								},
+							},
+							vectorIndex,
+							storage.embedding,
+						),
+					});
+					const transcript = await playCli(
+						[
+							[/命令：/u, "/new"],
+							[/已创建会话/u, `钟离 ${version} 通用配队`],
+							[/原文：|[A-Z_]{4,}：|资料不足：/u, "/exit"],
+						],
+						pull,
+						8,
+						6,
+						"",
+						{
+							TEYVAT_TOOL_MS: "450",
+							TEYVAT_WEB_SUPPLEMENT_MS:
+								branch === "supplement_timeout" ? "550" : "2600",
+							TEYVAT_TURN_MS: branch === "turn_timeout" ? "1300" : "7000",
+						},
+					);
+					assert.deepEqual(network, ["search", "inspect", "read"]);
+					const saved = await pool.query<{
+						id: string;
+						status: string;
+						ready: boolean;
+						expected_ids: string[];
+					}>(
+						"SELECT v.id, v.status, i.ready, i.expected_ids FROM guide_version v JOIN guide_source s ON s.id=v.source_id JOIN guide_index_checkpoint i ON i.version_id=v.id WHERE s.source_url=$1",
+						[url],
+					);
+					assert.equal(saved.rowCount, 1, transcript);
+					const row = saved.rows[0];
+					assert.ok(row && activeEmbedding);
+					if (branch === "success") {
+						assert.ok(transcript.includes(`原文：${url}`), transcript);
+						assert.equal(requests, 5);
+						assert.equal(row.status, "published");
+						assert.equal(row.ready, true);
+						assert.ok(
+							await vectorIndex.hasAll(
+								storage.embedding.id,
+								row.expected_ids,
+								signal,
+							),
+						);
+					} else {
+						assert.match(
+							transcript,
+							branch === "turn_timeout" ? /TURN_TIMEOUT：/u : /TOOL_TIMEOUT：/u,
+						);
+						assert.equal(requests, 2, "终止后不得重检或重发模型");
+						assert.equal(activeEmbedding.aborted, true);
+						assert.equal(row.status, "pending");
+						assert.equal(row.ready, false);
+						assert.equal(
+							(
+								await vectorIndex.vectors(
+									storage.embedding.id,
+									row.expected_ids,
+									signal,
+								)
+							).size,
+							0,
+						);
+					}
+				}
+			},
+		);
 		type Readback = {
 			status: string;
 			excerpts: { citationId: string; text: string }[];

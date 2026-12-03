@@ -34,6 +34,8 @@ export interface TurnToolObservation {
 }
 export interface TurnTool {
 	readonly definition: ToolDefinition;
+	/** 由应用登记的超时分类，不接受模型指定。 */
+	readonly timeClass?: "webSupplement";
 	readonly denyCode?: ToolRejection;
 	authorize(
 		call: ToolCall,
@@ -154,7 +156,7 @@ export function registeredTurnTools(
 							});
 							continue;
 						}
-						const timeout = budget.startTool();
+						const timeout = budget.startTool(tool.timeClass);
 						if (!timeout) throw new TurnToolError("BUDGET_EXHAUSTED");
 						const signal = AbortSignal.any([
 							batch.signal,
@@ -391,6 +393,7 @@ export function createGuideTools(
 		let versionLayer: string | null | undefined;
 		const tools: readonly TurnTool[] = [
 			{
+				timeClass: "webSupplement",
 				definition: schemaOf(
 					"search_web_guides",
 					"当前一批查库明确提示可补查时，单独调用一次。无需参数；应用使用本轮已确认的角色。",

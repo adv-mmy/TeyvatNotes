@@ -4,6 +4,7 @@ export interface TurnLimits {
 	readonly turnMs: number;
 	readonly modelMs: number;
 	readonly toolMs: number;
+	readonly webSupplementMs?: number;
 	readonly searchMs?: number;
 	readonly fetchMs?: number;
 	readonly modelCalls: number;
@@ -124,11 +125,15 @@ export class TurnBudget {
 		);
 	}
 
-	startTool(): AbortSignal | undefined {
+	startTool(timeClass?: "webSupplement"): AbortSignal | undefined {
 		this.signal.throwIfAborted();
 		if (!this.hasToolCapacity) return undefined;
 		this.tools++;
-		return AbortSignal.timeout(this.limits.toolMs);
+		const timeout =
+			timeClass === "webSupplement"
+				? (this.limits.webSupplementMs ?? this.limits.toolMs)
+				: this.limits.toolMs;
+		return AbortSignal.timeout(timeout);
 	}
 
 	recordRejection(count = 1): void {
