@@ -21,7 +21,7 @@ export const maxGuideExcerptCharacters = 360;
 
 /** 正文偏移为 JavaScript 字符串的半开区间，片段编号只在本轮可用。 */
 export interface GuideExcerpt {
-	readonly excerptId: string;
+	readonly citationId: string;
 	readonly start: number;
 	readonly end: number;
 }
@@ -62,6 +62,8 @@ export interface GuideEvidenceView {
 	readonly versionLayer?: string | null;
 	readonly supplementGap?: SupplementGap;
 	readonly evidence: ReadonlyMap<string, GuideEvidence>;
+	/** 只用于区分误填的真实候选和一般非法引用，不授予引用权限。 */
+	readonly candidateIds?: ReadonlySet<string>;
 	readonly gap: boolean;
 	readonly hasUnreadCandidates: boolean;
 }
@@ -86,8 +88,16 @@ export type GuideConditionDetail =
 export type GuideValidationDetail =
 	| GuideStructureDetail
 	| GuideConditionDetail
-	| "citation:excerpt_not_authorized";
-export type GuideValidationPath = `$.observations[${number}].excerptId`;
+	| GuideCitationDetail;
+type GuideCitationDetail =
+	| "citation:candidate_id_not_allowed"
+	| "citation:not_authorized"
+	| "citation:conflict_shared_chunk"
+	| "citation:conflict_text_not_supported";
+type CitationListPath =
+	| `$.${"observations" | "recommendations"}[${number}].citationIds`
+	| `$.gaps[0].sides[${number}].citationIds`;
+export type GuideValidationPath = `${CitationListPath}[${number}]`;
 
 export type GuideValidation =
 	| {
@@ -113,18 +123,18 @@ export type GuideValidation =
 	| {
 			readonly status: "failed";
 			readonly code: "INVALID_CITATION";
-			readonly validationDetail?: "citation:excerpt_not_authorized";
-			readonly validationPath?: GuideValidationPath;
+			readonly validationDetail: GuideCitationDetail;
+			readonly validationPath: GuideValidationPath;
 	  };
 
 const invalidCitation = (
-	validationPath?: GuideValidationPath,
+	validationPath: GuideValidationPath,
+	validationDetail: GuideCitationDetail = "citation:not_authorized",
 ): GuideValidation => ({
 	status: "failed",
 	code: "INVALID_CITATION",
-	...(validationPath
-		? { validationDetail: "citation:excerpt_not_authorized", validationPath }
-		: {}),
+	validationDetail,
+	validationPath,
 });
 const condition = (
 	validationDetail: GuideConditionDetail,
@@ -161,9 +171,7 @@ function fieldShape(
 	keys: readonly string[],
 	optional: readonly string[] = [],
 ): GuideStructureDetail | undefined {
-	const missing = keys.find(
-		(key) => key !== "evidenceIds" && !Object.hasOwn(value, key),
-	);
+	const missing = keys.find((key) => !Object.hasOwn(value, key));
 	if (missing) return `missing_field:${path}.${missing}`;
 	if (
 		Object.keys(value).some(
@@ -171,7 +179,6 @@ function fieldShape(
 		)
 	)
 		return `unexpected_fields:${path}`;
-	// evidenceIds 仍由 refs 校验并沿用 INVALID_CITATION。
 	return undefined;
 }
 
@@ -198,25 +205,114 @@ function relevant(
 	);
 }
 
-function refs(
-	value: unknown,
+interface ResolvedCitation {
+	readonly key: string;
+	readonly source: GuideEvidence;
+	readonly citation: GuideCitation;
+	readonly path: GuideValidationPath;
+}
+
+function citationLocation(
+	citation: GuideCitation,
+	start: number,
+	end: number,
+): string {
+	const lines = (value: string) => value.split("\n").length;
+	const match = /^(.* · 第 )(\d+)–(\d+) 行$/u.exec(citation.location);
+	if (!match) return citation.location;
+	const first = Number(match[2]);
+	const last = Number(match[3]);
+	// 只细化能与整个父窗口逐行核对的范围，其他来源沿用真实窗口定位。
+	if (last - first + 1 !== lines(citation.excerpt)) return citation.location;
+	const from = first + lines(citation.excerpt.slice(0, start)) - 1;
+	const through = first + lines(citation.excerpt.slice(0, end)) - 1;
+	return `${match[1]}${from}–${through} 行`;
+}
+
+function citationResolver(
 	scope: FrozenQueryScope,
 	turnId: string,
 	view: GuideEvidenceView,
-): GuideEvidence[] | undefined {
-	if (!strings(value) || !value.length) return undefined;
-	const records: GuideEvidence[] = [];
-	for (const id of value) {
-		const evidence = view.evidence.get(id);
-		if (
-			!evidence ||
-			evidence.evidenceId !== id ||
-			!relevant(scope, turnId, evidence, view.versionLayer)
-		)
-			return undefined;
-		records.push(evidence);
+) {
+	const byId = new Map<
+		string,
+		{ source: GuideEvidence; span: GuideExcerpt } | null
+	>();
+	for (const [key, source] of view.evidence) {
+		for (const span of source.excerpts)
+			byId.set(
+				span.citationId,
+				byId.has(span.citationId) ||
+					key !== source.evidenceId ||
+					!relevant(scope, turnId, source, view.versionLayer)
+					? null
+					: { source, span },
+			);
 	}
-	return records;
+	return (
+		value: unknown,
+		list: CitationListPath,
+	): ResolvedCitation[] | { error: GuideValidation } => {
+		if (!Array.isArray(value) || !value.length)
+			return { error: structure(`invalid_field:${list}`) };
+		const result: ResolvedCitation[] = [];
+		for (const [i, id] of value.entries()) {
+			const path: GuideValidationPath = `${list}[${i}]`;
+			if (!text(id)) return { error: structure(`invalid_field:${path}`) };
+			if (view.candidateIds?.has(id))
+				return {
+					error: invalidCitation(path, "citation:candidate_id_not_allowed"),
+				};
+			const entry = byId.get(id);
+			if (!entry) return { error: invalidCitation(path) };
+			const {
+				source,
+				span: { start, end },
+			} = entry;
+			const body = source.citation.excerpt;
+			if (
+				!Number.isInteger(start) ||
+				!Number.isInteger(end) ||
+				start < 0 ||
+				end <= start ||
+				end > body.length ||
+				!body.slice(start, end).trim()
+			)
+				return { error: invalidCitation(path) };
+			result.push({
+				key: JSON.stringify([
+					source.citation.documentVersionId,
+					source.chunkId,
+					source.citation.location,
+					start,
+					end,
+				]),
+				source,
+				path,
+				citation: {
+					...source.citation,
+					location: citationLocation(source.citation, start, end),
+					excerpt: body.slice(start, end),
+				},
+			});
+		}
+		return result;
+	};
+}
+
+function parentWindows(refs: readonly ResolvedCitation[]): GuideEvidence[] {
+	return [
+		...new Map(
+			refs.map(({ source }) => [
+				JSON.stringify([
+					source.citation.documentVersionId,
+					source.chunkId,
+					source.citation.location,
+				]),
+				source,
+			]),
+		).values(),
+	];
 }
 
 function premises(
@@ -228,11 +324,9 @@ function premises(
 	);
 }
 
-function cited(records: readonly GuideEvidence[]): readonly GuideCitation[] {
+function cited(refs: readonly ResolvedCitation[]): readonly GuideCitation[] {
 	return [
-		...new Map(
-			records.map((item) => [item.evidenceId, { ...item.citation }]),
-		).values(),
+		...new Map(refs.map(({ key, citation }) => [key, citation])).values(),
 	];
 }
 
@@ -280,30 +374,14 @@ function validObservation(value: unknown): value is string {
 
 function prepareObservations(
 	items: readonly unknown[],
-	scope: FrozenQueryScope,
-	turnId: string,
-	view: GuideEvidenceView,
-):
-	| { output: string[]; citations: Map<string, GuideCitation[]> }
-	| { error: GuideValidation } {
+	resolve: ReturnType<typeof citationResolver>,
+): { output: string[]; refs: ResolvedCitation[] } | { error: GuideValidation } {
 	const output: string[] = [];
-	const citations = new Map<string, GuideCitation[]>();
-	const excerpts = new Map<
-		string,
-		{ evidenceId: string; span: GuideExcerpt } | null
-	>();
-	if (items.length) {
-		for (const [evidenceId, record] of view.evidence)
-			for (const span of record.excerpts)
-				excerpts.set(
-					span.excerptId,
-					excerpts.has(span.excerptId) ? null : { evidenceId, span },
-				);
-	}
+	const refs: ResolvedCitation[] = [];
 	for (const [i, item] of items.entries()) {
 		const at = `$.observations[${i}]`;
 		if (!object(item)) return { error: structure(`invalid_field:${at}`) };
-		const shape = fieldShape(item, at, ["kind", "text", "excerptId"]);
+		const shape = fieldShape(item, at, ["kind", "text", "citationIds"]);
 		if (shape) return { error: structure(shape) };
 		if (
 			item.kind !== "teammate" &&
@@ -313,32 +391,16 @@ function prepareObservations(
 			return { error: structure(`invalid_field:${at}.kind`) };
 		if (!validObservation(item.text))
 			return { error: structure(`invalid_field:${at}.text`) };
-		if (!text(item.excerptId))
-			return { error: structure(`invalid_field:${at}.excerptId`) };
-		const entry = excerpts.get(item.excerptId);
-		const source = entry && refs([entry.evidenceId], scope, turnId, view)?.[0];
-		const body = source?.citation.excerpt;
-		const span = entry?.span;
-		if (
-			!source ||
-			body === undefined ||
-			!span ||
-			!Number.isInteger(span.start) ||
-			!Number.isInteger(span.end) ||
-			span.start < 0 ||
-			span.end <= span.start ||
-			span.end > body.length
-		)
-			return { error: invalidCitation(`$.observations[${i}].excerptId`) };
-		const excerpt = body.slice(span.start, span.end);
+		const selected = resolve(
+			item.citationIds,
+			`$.observations[${i}].citationIds`,
+		);
+		if ("error" in selected) return selected;
 		const line = `${observationLabels[item.kind]}：${item.text.trim()}`;
 		if (!output.includes(line)) output.push(line);
-		const entries = citations.get(source.evidenceId) ?? [];
-		if (!entries.some((cite) => cite.excerpt === excerpt))
-			entries.push({ ...source.citation, excerpt });
-		citations.set(source.evidenceId, entries);
+		refs.push(...selected);
 	}
-	return { output, citations };
+	return { output, refs };
 }
 
 type TeamSlot = {
@@ -578,33 +640,34 @@ export function validateGuideAnswer(
 	if (hasAnswer && draft.gaps.length)
 		return structure("status_conflict:both_nonempty");
 
+	const resolve = citationResolver(scope, turnId, view);
 	if (hasAnswer) {
-		const notes = prepareObservations(observations, scope, turnId, view);
+		const notes = prepareObservations(observations, resolve);
 		if ("error" in notes) return notes.error;
-		const sources = new Map<string, GuideEvidence>();
+		const refs = [...notes.refs];
 		const teams: { text: string; usable: boolean }[] = [];
 		for (const [i, item] of (draft.recommendations as unknown[]).entries()) {
 			const path = `$.recommendations[${i}]`;
 			if (!object(item)) return structure(`invalid_field:${path}`);
-			const fields = fieldShape(item, path, ["team", "evidenceIds"]);
+			const fields = fieldShape(item, path, ["team", "citationIds"]);
 			if (fields) return structure(fields);
 			const result = validateTeam(item.team, `${path}.team`, terms);
 			if ("detail" in result) return structure(result.detail);
 			const { team } = result;
-			const records = refs(item.evidenceIds, scope, turnId, view);
-			if (!records) return invalidCitation();
+			const selected = resolve(
+				item.citationIds,
+				`$.recommendations[${i}].citationIds`,
+			);
+			if ("error" in selected) return selected.error;
 			if (!team.some((slot) => slot.characterId === scope.entityId))
 				return condition("recommendation:target_missing");
-			for (const record of records) sources.set(record.evidenceId, record);
-			teams.push(showTeam(scope, team, records, terms));
+			refs.push(...selected);
+			teams.push(showTeam(scope, team, parentWindows(selected), terms));
 		}
 		teams.sort((a, b) => Number(b.usable) - Number(a.usable));
 		const sections: string[] = [];
 		if (notes.output.length) {
-			const noteSources = [...notes.citations.keys()].flatMap((id) => {
-				const record = view.evidence.get(id);
-				return record ? [record] : [];
-			});
+			const noteSources = parentWindows(notes.refs);
 			sections.push(
 				show(
 					`配队思路：\n${notes.output.join("\n")}`,
@@ -620,12 +683,7 @@ export function validateGuideAnswer(
 		return {
 			status: "answered",
 			text: sections.join("\n\n"),
-			citations: [
-				...notes.citations.values(),
-				[...sources.values()]
-					.filter((source) => !notes.citations.has(source.evidenceId))
-					.map((source) => source.citation),
-			].flat(),
+			citations: cited(refs),
 		};
 	}
 	if (draft.gaps.length !== 1) return structure("invalid_gap_count");
@@ -662,7 +720,7 @@ export function validateGuideAnswer(
 	if (!Array.isArray(gap.sides) || gap.sides.length !== 2)
 		return structure(`invalid_field:${gapPath}.sides`);
 	const chunks = new Set<string>();
-	const records: GuideEvidence[] = [];
+	const refs: ResolvedCitation[] = [];
 	const output: string[] = [];
 	for (const [i, item] of (gap.sides as unknown[]).entries()) {
 		const path = `${gapPath}.sides[${i}]`;
@@ -670,41 +728,49 @@ export function validateGuideAnswer(
 		const sideFields = fieldShape(item, path, [
 			"conclusion",
 			"conditions",
-			"evidenceIds",
+			"citationIds",
 		]);
 		if (sideFields) return structure(sideFields);
 		if (!text(item.conclusion))
 			return structure(`invalid_field:${path}.conclusion`);
 		if (!strings(item.conditions))
 			return structure(`invalid_field:${path}.conditions`);
-		const sources = refs(item.evidenceIds, scope, turnId, view);
-		if (!sources || sources.some((record) => chunks.has(record.chunkId)))
-			return invalidCitation();
+		const selected = resolve(
+			item.citationIds,
+			`$.gaps[0].sides[${i}].citationIds`,
+		);
+		if ("error" in selected) return selected.error;
+		const shared = selected.find(({ source }) => chunks.has(source.chunkId));
+		if (shared)
+			return invalidCitation(shared.path, "citation:conflict_shared_chunk");
+		const sources = parentWindows(selected);
 		if (!premises(item.conditions, sources))
 			return condition("conflict:premise_not_matched_exactly");
 		const { conclusion, conditions } = item;
 		if (
 			sources.some((record) => record.fromWeb) &&
-			(!sources.some((record) =>
-				record.citation.excerpt.includes(conclusion),
+			(!selected.some(({ citation }) =>
+				citation.excerpt.includes(conclusion),
 			) ||
 				conditions.some(
 					(condition) =>
-						!sources.some(
-							(record) =>
-								record.conditions.includes(condition) ||
-								record.citation.excerpt.includes(condition),
+						!sources.some((record) => record.conditions.includes(condition)) &&
+						!selected.some(({ citation }) =>
+							citation.excerpt.includes(condition),
 						),
 				))
 		)
-			return invalidCitation();
+			return invalidCitation(
+				`$.gaps[0].sides[${i}].citationIds[0]`,
+				"citation:conflict_text_not_supported",
+			);
 		for (const source of sources) chunks.add(source.chunkId);
 		output.push(show(item.conclusion, item.conditions, sources));
-		records.push(...sources);
+		refs.push(...selected);
 	}
 	return {
 		status: "answered",
 		text: `已回读的攻略存在分歧，不能给出唯一结论。\n\n${output.map((value, i) => `观点 ${i + 1}：${value}`).join("\n\n")}`,
-		citations: cited(records),
+		citations: cited(refs),
 	};
 }

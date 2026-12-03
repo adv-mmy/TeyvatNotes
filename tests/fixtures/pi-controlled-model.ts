@@ -423,17 +423,18 @@ const runGuideModel: StreamFn = (model, context) => {
 			characterId,
 			equipmentIds: characterId === teammate && weapon ? [weapon] : [],
 		}));
-	const rec = (evidenceId: string, slots = team("队友丙")) =>
+	const rec = (citationIds: string[], slots = team("队友丙")) =>
 		answer({
 			recommendations: [
 				{
 					team: slots,
-					evidenceIds: [evidenceId],
+					citationIds,
 				},
 			],
 			gaps: [],
 		});
-	if (scenario === "guides-forged") return rec(id);
+	assert.match(id, /^cand_/u);
+	if (scenario === "guides-forged") return rec([id]);
 	const evidence = resultFor("body_2");
 	if (excerptScenario) {
 		const second = candidates.find(
@@ -481,22 +482,26 @@ const runGuideModel: StreamFn = (model, context) => {
 		assert.ok(
 			chosen &&
 				!evidence.excerpts.some(
-					({ excerptId }: { excerptId: string }) =>
-						excerptId === chosen.excerptId,
+					({ citationId }: { citationId: string }) =>
+						citationId === chosen.citationId,
 				),
 		);
 		return answer({
 			recommendations: [
-				{ team: team("队友丙"), evidenceIds: [next.evidenceId] },
+				{
+					team: team("队友丙"),
+					citationIds: [chosen.citationId, next.excerpts[1].citationId],
+				},
 			],
 			observations: [
 				{
 					kind: "teammate",
 					text: "可以从队友丙入手，再给辅助位留出调整空间。",
-					excerptId:
+					citationIds: [
 						scenario === "guides-observation-forged"
-							? "x-forged-test-id"
-							: chosen.excerptId,
+							? "cite_forged_test_id"
+							: chosen.citationId,
+					],
 				},
 			],
 			gaps: [],
@@ -510,6 +515,10 @@ const runGuideModel: StreamFn = (model, context) => {
 		assert.deepEqual(evidence, { status: "incomplete" });
 		return gap();
 	}
+	assert.ok(!Object.hasOwn(evidence, "evidenceId"));
+	const citationId = evidence.excerpts[0]?.citationId;
+	assert.match(citationId, /^cite_/u);
+	if (scenario === "guides-candidate-as-citation") return rec([citationId, id]);
 	if (scenario === "guides-condition-unread") return gap();
 	if (scenario === "guides-control-display") {
 		const excerpt = evidence.excerpts[0];
@@ -520,7 +529,7 @@ const runGuideModel: StreamFn = (model, context) => {
 				{
 					kind: "role",
 					text: "按原文说明两项分工。",
-					excerptId: excerpt.excerptId,
+					citationIds: [excerpt.citationId],
 				},
 			],
 			gaps: [],
@@ -528,7 +537,7 @@ const runGuideModel: StreamFn = (model, context) => {
 	}
 	const formatProbe = {
 		text: "不能进入普通诊断的模拟正文",
-		evidenceIds: [evidence.evidenceId],
+		citationIds: [citationId],
 	};
 	if (scenario === "guides-format-fence")
 		return controlledResponse(model, [
@@ -545,7 +554,7 @@ const runGuideModel: StreamFn = (model, context) => {
 	if (scenario === "guides-format-conflict")
 		return answer({
 			recommendations: [
-				{ team: team("队友丙"), evidenceIds: formatProbe.evidenceIds },
+				{ team: team("队友丙"), citationIds: formatProbe.citationIds },
 			],
 			gaps: [
 				{ kind: "insufficient_evidence", text: "不能进入普通诊断的模拟缺口" },
@@ -553,14 +562,14 @@ const runGuideModel: StreamFn = (model, context) => {
 		});
 	if (scenario === "guides-constraints")
 		return rec(
-			evidence.evidenceId,
+			[citationId],
 			evidence.requiredEquipmentIds.length
 				? team("队友丙", evidence.requiredEquipmentIds[0])
 				: team("角色乙"),
 		);
 	if (scenario === "guides-equipment")
-		return rec(evidence.evidenceId, team("队友丙", "试验弓"));
-	return rec(evidence.evidenceId);
+		return rec([citationId], team("队友丙", "试验弓"));
+	return rec([citationId]);
 };
 
 const stream: StreamFn = (model, context, options) => {

@@ -156,7 +156,11 @@ export class RunTurn {
 	constructor(
 		private readonly runtime: AgentRuntime,
 		private readonly limits: TurnLimits,
-		private readonly createToolEnvironment: TurnToolEnvironmentFactory,
+		private readonly createToolEnvironment: (
+			...args: Parameters<TurnToolEnvironmentFactory>
+		) =>
+			| ReturnType<TurnToolEnvironmentFactory>
+			| Promise<ReturnType<TurnToolEnvironmentFactory>>,
 		private readonly diagnose: (
 			info: ReturnType<TurnBudget["summary"]> & {
 				sessionId: string;
@@ -268,7 +272,7 @@ export class RunTurn {
 						: {}),
 				});
 				recorded = committed.outcome;
-				await context.warmAfterCommit(() => session.history());
+				void context.warmAfterCommit(() => session.history());
 				if (recorded.status === "failed") {
 					validationDetail = outcome.validationDetail;
 					validationPath = outcome.validationPath;
@@ -303,7 +307,7 @@ export class RunTurn {
 		let environment: TurnToolEnvironment | undefined;
 		let terminal: ToolFailure | undefined;
 		try {
-			const tools = this.createToolEnvironment({
+			const tools = await this.createToolEnvironment({
 				turnId,
 				budget,
 				...(scope ? { scope } : {}),

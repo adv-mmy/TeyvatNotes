@@ -418,6 +418,22 @@ class CompactionFailure extends Error {
 	}
 }
 
+function fitSummary(text: string, limit: number) {
+	const jsonBytes = (value: string) =>
+		Buffer.byteLength(JSON.stringify(value), "utf8") - 2;
+	if (jsonBytes(text) <= limit) return text;
+	// 摘要是可缩减的派生背景。按 Unicode 字符缩减，绝不截断本轮问题、工具或证据。
+	let prefix = "";
+	let remaining = limit;
+	for (const point of text) {
+		const bytes = jsonBytes(point);
+		if (bytes > remaining) break;
+		prefix += point;
+		remaining -= bytes;
+	}
+	return prefix.trimEnd() + (prefix && remaining >= jsonBytes("…") ? "…" : "");
+}
+
 /** 让 Pi 组装摘要请求；实际发送仍只走应用预算和已装配的模型传输。 */
 async function summarizeHistory(
 	plan: NonNullable<AgentRunInput["compaction"]>,
@@ -427,6 +443,7 @@ async function summarizeHistory(
 	signal: AbortSignal,
 	minimumAnswerContext: string,
 ) {
+	let answerAllowance = maxSessionSummaryBytes;
 	const result = await generateSummaryWithUsage(
 		historyMessages(model, plan.uncovered),
 		model,
@@ -444,6 +461,7 @@ async function summarizeHistory(
 				compaction: { minimumAnswerContext },
 			});
 			if (!prepared.allowed) throw new CompactionFailure(prepared.code);
+			answerAllowance = prepared.summaryJsonBytes ?? maxSessionSummaryBytes;
 			const modelSignal = prepared.deadline
 				? AbortSignal.any([signal, prepared.deadline])
 				: signal;
@@ -472,9 +490,11 @@ async function summarizeHistory(
 		},
 	);
 	signal.throwIfAborted();
-	const text = result.text.trim();
-	if (!text || Buffer.byteLength(text, "utf8") > maxSessionSummaryBytes)
-		throw new CompactionFailure("INVALID_MODEL_RESPONSE");
+	const text = fitSummary(
+		result.text.trim(),
+		Math.min(answerAllowance, maxSessionSummaryBytes),
+	);
+	if (!text) throw new CompactionFailure("INVALID_MODEL_RESPONSE");
 	return text;
 }
 

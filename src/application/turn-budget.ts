@@ -48,23 +48,39 @@ export class TurnBudget {
 	prepare(draft: ModelRequestDraft): PreparedModelRequest {
 		this.signal.throwIfAborted();
 		draft.signal.throwIfAborted();
-		const output = draft.compaction
-			? Math.min(1_024, this.limits.maxOutputTokens)
-			: this.limits.maxOutputTokens;
-		const estimate = this.estimate(draft.serializedContext, output);
-		if (estimate > this.limits.contextTokens)
-			return { allowed: false, code: "CONTEXT_WINDOW_EXCEEDED" };
+		const { contextTokens, maxOutputTokens, cumulativeTokens, modelCalls } =
+			this.limits;
+		const input = this.estimate(draft.serializedContext, 0);
 		const next = draft.compaction
-			? this.estimate(
-					draft.compaction.minimumAnswerContext,
-					this.limits.maxOutputTokens,
-				)
+			? this.estimate(draft.compaction.minimumAnswerContext, maxOutputTokens)
 			: 0;
-		if (next > this.limits.contextTokens)
+		const remaining = cumulativeTokens - this.accountedTokens;
+		// 4 是输出预算与序列化字节配额的分配比例，不假设供应商的 Token 恒等于字节。
+		// 适配器还会执行实际 JSON 字节上限，包含引号、换行等转义的开销。
+		const serializedBytesPerToken = 4;
+		const windowOutput = draft.compaction
+			? Math.min(
+					1_024,
+					maxOutputTokens,
+					contextTokens - input,
+					Math.floor((contextTokens - next) / serializedBytesPerToken),
+				)
+			: maxOutputTokens;
+		if (windowOutput < 1 || input + windowOutput > contextTokens)
 			return { allowed: false, code: "CONTEXT_WINDOW_EXCEEDED" };
+		const output = draft.compaction
+			? Math.min(
+					windowOutput,
+					Math.floor(
+						(remaining - input - next) / (1 + serializedBytesPerToken),
+					),
+				)
+			: windowOutput;
+		const estimate = input + output;
 		if (
-			this.models + (draft.compaction ? 2 : 1) > this.limits.modelCalls ||
-			this.accountedTokens + estimate + next > this.limits.cumulativeTokens
+			output < 1 ||
+			this.models + (draft.compaction ? 2 : 1) > modelCalls ||
+			estimate > remaining
 		)
 			return { allowed: false, code: "BUDGET_EXHAUSTED" };
 		this.models++;
@@ -74,6 +90,9 @@ export class TurnBudget {
 		return {
 			allowed: true,
 			maxOutputTokens: output,
+			...(draft.compaction
+				? { summaryJsonBytes: output * serializedBytesPerToken }
+				: {}),
 			deadline: AbortSignal.timeout(this.limits.modelMs),
 		};
 	}

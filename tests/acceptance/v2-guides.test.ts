@@ -194,10 +194,10 @@ test(
 		assert.equal(extra.length, 0);
 		assert.equal(trace.status, "answered");
 		assert.deepEqual([trace.modelCalls, trace.toolCalls], [3, 3]);
-		assert.equal(cli.output().match(/引用：隔离攻略 G-01/gu)?.length, 2);
+		assert.equal(cli.output().match(/引用：隔离攻略 G-01/gu)?.length, 4);
 		assert.equal(
 			cli.output().match(/引用：隔离攻略 G-01｜7.1｜第 8 段/gu)?.length,
-			2,
+			4,
 		);
 		assert.equal(cli.output().match(/角色甲的队友备选：队友丙。/gu)?.length, 2);
 		assert.doesNotMatch(
@@ -218,14 +218,32 @@ test(
 		await cli.close();
 		const [trace, ...extra] = cli.diagnostics();
 		assert.equal(extra.length, 0);
-		assert.equal(trace.validationDetail, "citation:excerpt_not_authorized");
-		assert.equal(trace.validationPath, "$.observations[0].excerptId");
+		assert.equal(trace.validationDetail, "citation:not_authorized");
+		assert.equal(trace.validationPath, "$.observations[0].citationIds[0]");
 		assert.deepEqual([trace.modelCalls, trace.toolCalls], [3, 3]);
 		assert.doesNotMatch(
 			cli.output(),
-			/配队思路：|引用：|x-forged-test-id|validationPath/u,
+			/配队思路：|引用：|cite_forged_test_id|validationPath/u,
 		);
-		assert.doesNotMatch(cli.errors(), /x-forged-test-id|队友丙/u);
+		assert.doesNotMatch(cli.errors(), /cite_forged_test_id|队友丙/u);
+	},
+);
+
+test(
+	"真实 CLI＋Pi：完整回读后误填真实候选 ID，拒绝并给出数组元素路径",
+	linux,
+	async (t) => {
+		const cli = await open(t, "guides-candidate-as-citation");
+		cli.send("小甲 7.1 通用配队");
+		await cli.until(/INVALID_CITATION：/u);
+		await cli.close();
+		const [trace, ...extra] = cli.diagnostics();
+		assert.equal(extra.length, 0);
+		assert.equal(trace.validationDetail, "citation:candidate_id_not_allowed");
+		assert.equal(trace.validationPath, "$.recommendations[0].citationIds[1]");
+		assert.deepEqual([trace.modelCalls, trace.toolCalls], [3, 2]);
+		assert.doesNotMatch(cli.output(), /配队建议：|参考配队：|引用：/u);
+		assert.doesNotMatch(cli.errors(), /cand_[a-f0-9-]{36}|cite_[\w-]+\./u);
 	},
 );
 

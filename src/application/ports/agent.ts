@@ -89,6 +89,8 @@ export type PreparedModelRequest =
 			readonly allowed: true;
 			readonly deadline?: AbortSignal;
 			readonly maxOutputTokens?: number;
+			/** 摘要嵌进下一次请求后，JSON 字符串内容（不含外层引号）的字节上限。 */
+			readonly summaryJsonBytes?: number;
 			readonly contextVariant?: "trimmed";
 	  }
 	| { readonly allowed: false; readonly code: ModelGateError };

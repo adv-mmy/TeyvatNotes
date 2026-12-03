@@ -195,6 +195,7 @@ test("污染、不可用及跨会话缓存均不能覆盖已确认条件或成�
 	try {
 		const build = new BuildContext(budget, cache);
 		await build.assemble(history);
+		await build.warmAfterCommit(() => history);
 		const key = [...records.keys()][0];
 		assert.ok(key);
 		assert.ok(
@@ -206,6 +207,7 @@ test("污染、不可用及跨会话缓存均不能覆盖已确认条件或成�
 			history.conditions,
 		);
 		assert.equal(build.cacheStatus, "miss");
+		await build.warmAfterCommit(() => history);
 		await build.assemble(history);
 		assert.equal(build.cacheStatus, "hit");
 		for (const update of [
@@ -217,6 +219,73 @@ test("污染、不可用及跨会话缓存均不能覆盖已确认条件或成�
 		}
 	} finally {
 		budget.close();
+	}
+});
+
+test("缓存未命中时，不等待慢写即开始问答并返回已提交结果", async () => {
+	let committed = false;
+	let attempts = 0;
+	let writes = 0;
+	const blocked = Promise.withResolvers<void>();
+	const cache: ContextCache = {
+		async read() {
+			return { kind: "miss" };
+		},
+		async write() {
+			writes++;
+			await blocked.promise;
+		},
+	};
+	const sessionId = randomUUID();
+	const runtime = await setup((model) => {
+		attempts++;
+		assert.equal(writes, 0);
+		return answer(
+			model,
+			say(
+				JSON.stringify({ status: "needs_clarification", text: "请确认目标" }),
+			),
+		);
+	});
+	const service = new RunTurn(
+		runtime,
+		{ ...readConfig({}).limits, turnMs: 500 },
+		registeredTurnTools([]),
+		undefined,
+		undefined,
+		[],
+		cache,
+	);
+	try {
+		const result = await service.runTurn(
+			{
+				sessionId,
+				history: () => ({ sessionId, turns: [], conditions: {} }),
+				begin: async () => randomUUID(),
+				async commit({ turnId, outcome }) {
+					committed = true;
+					return { turnId, outcome, prompt: "测试" };
+				},
+				async close() {},
+				async abandonClarification() {
+					assert.fail();
+				},
+				async appendConfirmedConditions() {
+					assert.fail();
+				},
+			},
+			{ kind: "run", prompt: "测试" },
+			freshSignal(),
+		);
+		assert.ok(committed);
+		assert.deepEqual(result.outcome, {
+			status: "needs_clarification",
+			text: "请确认目标",
+		});
+		assert.equal(attempts, 1);
+		assert.equal(writes, 1);
+	} finally {
+		blocked.resolve();
 	}
 });
 
@@ -272,6 +341,7 @@ test("隔离 Redis：同一追问经命中、过期与不可达路径保留本�
 		const prime = new BuildContext(budget, cache);
 		if (!down) {
 			await prime.assemble(snapshot);
+			await prime.warmAfterCommit(() => snapshot);
 			const changed = new TurnBudget(
 				{ ...limits, contextTokens: limits.contextTokens + 512 },
 				freshSignal(),
@@ -393,14 +463,17 @@ test("隔离 Redis：同一追问经命中、过期与不可达路径保留本�
 			);
 			if (path === "hit") {
 				const next = new BuildContext(budget, cache);
-				await next.assemble(view);
+				for (let attempt = 0; attempt < 20; attempt++) {
+					await next.assemble(view);
+					if (next.cacheStatus === "hit") break;
+					await delay(10);
+				}
 				assert.equal(next.cacheStatus, "hit", "下一次真实提交位置应已预热");
 			}
 		}
 	} finally {
 		budget.close();
-		cache.close();
-		offline.close();
+		await Promise.all([cache.close(), offline.close()]);
 	}
 });
 
@@ -497,13 +570,14 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 		"protected",
 		"timeout",
 		"generate",
+		"long",
 		"reuse",
 	] as const) {
 		const budget = new TurnBudget(
 			{
 				...defaults,
 				...(branch === "calls" || branch === "reuse" ? { modelCalls: 1 } : {}),
-				...(branch === "tokens" ? { cumulativeTokens: 7_000 } : {}),
+				...(branch === "tokens" ? { cumulativeTokens: 4_500 } : {}),
 				...(branch === "timeout" ? { modelMs: 20 } : {}),
 			},
 			signal,
@@ -536,7 +610,12 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 					assert.ok(wire.includes("旧问题-0"));
 					assert.ok(!wire.includes("旧问题-13") && !wire.includes("当前问题"));
 					assert.ok(!wire.includes("不可用某角色"));
-					assert.equal(options?.maxTokens, 1_024);
+					if (branch === "long") {
+						assert.ok(
+							options?.maxTokens && options.maxTokens < 650,
+							"必须在发送摘要前调低输出额度",
+						);
+					} else assert.equal(options?.maxTokens, 1_024);
 					assert.equal(options?.maxRetries, 0);
 					sent.push("summary");
 					if (branch === "timeout") {
@@ -556,7 +635,14 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 							);
 						});
 					}
-					return answer(model, say("SDK 派生摘要"));
+					return answer(
+						model,
+						say(
+							branch === "long"
+								? `SDK 派生摘要\n${'字"\\\n\t'.repeat(375)}`
+								: "SDK 派生摘要",
+						),
+					);
 				}
 				sent.push("answer");
 				assert.ok(
@@ -566,6 +652,9 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 				assert.ok(wire.includes("旧问题-13") && wire.includes("不可用某角色"));
 				assert.ok(wire.includes("当前问题") && !wire.includes("旧问题-0"));
 				assert.equal(options?.maxTokens, 1_800);
+				assert.ok(
+					Buffer.byteLength(wire) + 128 + 1800 <= defaults.contextTokens,
+				);
 				return answer(model, say("正常作答"));
 			});
 			const outcome = await runtime.run(
@@ -576,6 +665,9 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 							? `当前问题 ${"P".repeat(9_000)}`
 							: "当前问题",
 					conditions: history.conditions,
+					...(branch === "long"
+						? { answerInstructions: "P".repeat(3_990) }
+						: {}),
 					tools: [],
 					trimContext: builder.trim,
 				},
@@ -594,7 +686,7 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 			);
 			assert.deepEqual(
 				outcome,
-				branch === "generate" || branch === "reuse"
+				branch === "generate" || branch === "reuse" || branch === "long"
 					? { status: "completed", text: "正常作答" }
 					: {
 							status: "failed",
@@ -609,7 +701,7 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 			);
 			assert.deepEqual(
 				sent,
-				branch === "generate"
+				branch === "generate" || branch === "long"
 					? ["summary", "answer"]
 					: branch === "reuse"
 						? ["answer"]
@@ -623,6 +715,14 @@ test("Pi 摘要按实际请求核算，复用同一历史，条件变化使旧�
 				saved = builder.committed();
 				assert.equal(saved?.summary?.throughTurnId, "old-12");
 				assert.equal(saved?.summary?.text, "SDK 派生摘要");
+			} else if (branch === "long") {
+				assert.match(
+					builder.committed()?.summary?.text ?? "",
+					/^SDK 派生摘要/u,
+				);
+				assert.ok(
+					Buffer.byteLength(builder.committed()?.summary?.text ?? "") < 2600,
+				);
 			} else {
 				assert.equal(builder.committed()?.summary, undefined);
 			}

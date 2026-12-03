@@ -179,6 +179,7 @@ test("当前版本检索故障不进入未知版本层", async () => {
 	assert.deepEqual(versionLayers, ["7.10"]);
 });
 
+const referenceBody = "示例阵容：甲＋乙＋丙＋丁。\n辅助位：丁。";
 const reference: GuideEvidence = {
 	evidenceId: "e1",
 	turnId: "t1",
@@ -191,14 +192,14 @@ const reference: GuideEvidence = {
 	requiredCharacterIds: ["甲", "乙"],
 	requiredEquipmentIds: ["试验弓"],
 	conditions: ["须持有试验弓"],
-	excerpts: [],
+	excerpts: [{ citationId: "cite_e1", start: 0, end: referenceBody.length }],
 	citation: {
 		source: "原文",
 		url: "https://example.test/a",
 		version: "7.10",
 		documentVersionId: "d1",
 		location: "第 2 段",
-		excerpt: "示例阵容：甲＋乙＋丙＋丁。\n辅助位：丁。",
+		excerpt: referenceBody,
 	},
 };
 const testView = (...records: GuideEvidence[]): GuideEvidenceView => ({
@@ -227,7 +228,7 @@ const recommendation = {
 		characterId,
 		equipmentIds: [] as string[],
 	})),
-	evidenceIds: ["e1"],
+	citationIds: ["cite_e1"],
 };
 const draft = (items: unknown[], gaps: unknown[] = []) =>
 	JSON.stringify({ recommendations: items, gaps });
@@ -266,7 +267,7 @@ test("完整回读未确认回送之前，片段编号不能用于答复", async
 		});
 		assert.ok(read?.ok);
 		const { excerpts } = read.content as {
-			excerpts: { excerptId: string; text: string }[];
+			excerpts: { citationId: string; text: string }[];
 		};
 		const part = excerpts[0];
 		assert.ok(part);
@@ -279,7 +280,11 @@ test("完整回读未确认回送之前，片段编号不能用于答复", async
 					recommendations: [],
 					gaps: [],
 					observations: [
-						{ kind: "role", text: "总结隔离样本。", excerptId: part.excerptId },
+						{
+							kind: "role",
+							text: "总结隔离样本。",
+							citationIds: [part.citationId],
+						},
 					],
 				}),
 				scope,
@@ -290,8 +295,8 @@ test("完整回读未确认回送之前，片段编号不能用于答复", async
 		assert.deepEqual(evaluate(), {
 			status: "failed",
 			code: "INVALID_CITATION",
-			validationDetail: "citation:excerpt_not_authorized",
-			validationPath: "$.observations[0].excerptId",
+			validationDetail: "citation:not_authorized",
+			validationPath: "$.observations[0].citationIds[0]",
 		});
 		tools.confirmDelivery(["read"]);
 		const answered = evaluate();
@@ -314,8 +319,9 @@ test("只提供分工资料也能回答；可附原文未作为整队列出的�
 		requiredCharacterIds: [],
 		requiredEquipmentIds: [],
 		excerpts: [
+			{ citationId: "cite_e1", start: 0, end: firstLine.trimEnd().length },
 			{
-				excerptId: "x-e1-2",
+				citationId: "cite_e1_2",
 				start: firstLine.length,
 				end: firstLine.length + quote.length,
 			},
@@ -328,7 +334,7 @@ test("只提供分工资料也能回答；可附原文未作为整队列出的�
 	const observation = {
 		kind: "role",
 		text: "辅助位可选丁，主要职责是降低敌方抗性。",
-		excerptId: "x-e1-2",
+		citationIds: ["cite_e1_2"],
 	};
 	const resolve = (item: object, teams: unknown[] = [], read = source) =>
 		validateGuideAnswer(
@@ -349,26 +355,38 @@ test("只提供分工资料也能回答；可附原文未作为整队列出的�
 	assert.doesNotMatch(summary.text, /辅助位：丁可减抗。|资料不足|参考配队/u);
 	assert.deepEqual(summary.citations, [{ ...source.citation, excerpt: quote }]);
 
-	const withTeam = resolve(observation, [recommendation]);
+	const withTeam = resolve(observation, [
+		{ ...recommendation, citationIds: ["cite_e1", "cite_e1_2"] },
+	]);
 	assert.ok(withTeam.status === "answered");
 	assert.match(
 		withTeam.text,
 		/^配队思路：[\s\S]+配队建议（模型整理）：\n参考配队：甲＋乙＋丙＋丁/u,
 	);
-	assert.deepEqual(withTeam.citations, summary.citations);
+	assert.deepEqual(withTeam.citations, [
+		...summary.citations,
+		{ ...source.citation, excerpt: firstLine.trimEnd() },
+	]);
 	assert.deepEqual(
-		resolve(observation, [{ ...recommendation, evidenceIds: ["forged"] }]),
-		{ status: "failed", code: "INVALID_CITATION" },
+		resolve(observation, [
+			{ ...recommendation, citationIds: ["cite_e1", "forged"] },
+		]),
+		{
+			status: "failed",
+			code: "INVALID_CITATION",
+			validationDetail: "citation:not_authorized",
+			validationPath: "$.recommendations[0].citationIds[1]",
+		},
 	);
 	for (const invalid of [
-		resolve({ ...observation, excerptId: "not-authorized" }),
-		resolve({ ...observation, excerptId: "e1" }),
+		resolve({ ...observation, citationIds: ["not-authorized"] }),
+		resolve({ ...observation, citationIds: ["e1"] }),
 		resolve(observation, [], { ...source, turnId: "old" }),
 		resolve(observation, [], { ...source, scopeId: "other" }),
 		resolve(observation, [], { ...source, windowComplete: false }),
 		resolve(observation, [], {
 			...source,
-			excerpts: [{ excerptId: "x-e1-2", start: 0, end: 900 }],
+			excerpts: [{ citationId: "cite_e1_2", start: 0, end: 900 }],
 		}),
 		resolve(observation, [], {
 			...source,
@@ -378,10 +396,10 @@ test("只提供分工资料也能回答；可附原文未作为整队列出的�
 		assert.deepEqual(invalid, {
 			status: "failed",
 			code: "INVALID_CITATION",
-			validationDetail: "citation:excerpt_not_authorized",
-			validationPath: "$.observations[0].excerptId",
+			validationDetail: "citation:not_authorized",
+			validationPath: "$.observations[0].citationIds[0]",
 		});
-	for (const extra of [{ excerpt: quote }, { evidenceId: "e1" }])
+	for (const extra of [{ excerpt: quote }, { excerptId: "cite_e1_2" }])
 		assert.deepEqual(resolve({ ...observation, ...extra }), {
 			status: "failed",
 			code: "INVALID_ANSWER_STRUCTURE",
@@ -411,6 +429,9 @@ test("装备和命座由独立前提判定，不要求原文出现整队", () =>
 		requiredCharacterIds: [],
 		requiredEquipmentIds: [],
 		conditions: ["甲需达到二命"],
+		excerpts: [
+			{ citationId: "cite_e1", start: 0, end: "辅助位：丁可减抗。".length },
+		],
 		citation: { ...reference.citation, excerpt: "辅助位：丁可减抗。" },
 	};
 	const result = validateGuideAnswer(
@@ -555,7 +576,7 @@ test("攻略格式错误只报告固定原因和字段路径，合法资料不�
 		[draft([], []), "status_conflict:both_empty"],
 		[draft([recommendation], [gap]), "status_conflict:both_nonempty"],
 		[
-			draft([{ evidenceIds: ["e1"] }]),
+			draft([{ citationIds: ["cite_e1"] }]),
 			"missing_field:$.recommendations[0].team",
 		],
 		[
@@ -582,18 +603,22 @@ test("攻略格式错误只报告固定原因和字段路径，合法资料不�
 	);
 	assert.deepEqual(
 		validateGuideAnswer(
-			draft([{ ...recommendation, evidenceIds: undefined }]),
+			draft([{ team: recommendation.team, evidenceIds: ["e1"] }]),
 			scope,
 			"t1",
 			testView(reference),
 		),
-		{ status: "failed", code: "INVALID_CITATION" },
+		{
+			status: "failed",
+			code: "INVALID_ANSWER_STRUCTURE",
+			validationDetail: "missing_field:$.recommendations[0].citationIds",
+		},
 	);
 });
 
 test("伪造、跨轮、错范围、错版本、正文截断都不是引用", () => {
 	for (const record of [
-		{ ...reference, evidenceId: "other" },
+		{ ...reference, excerpts: [] },
 		{ ...reference, turnId: "t0" },
 		{ ...reference, scopeId: "s0" },
 		{ ...reference, gameVersions: { from: "8.1", through: "8.1" } },
@@ -609,6 +634,8 @@ test("伪造、跨轮、错范围、错版本、正文截断都不是引用", ()
 			{
 				status: "failed",
 				code: "INVALID_CITATION",
+				validationDetail: "citation:not_authorized",
+				validationPath: "$.recommendations[0].citationIds[0]",
 			},
 		);
 	}
@@ -769,17 +796,22 @@ test("必需装备持有未知时仍给参考，未知前提不能标可用", ()
 });
 
 test("同范围冲突要分别引用双方，不用同一段原文冒充两个观点", () => {
-	const second = { ...reference, evidenceId: "e2", chunkId: "c2" };
+	const second: GuideEvidence = {
+		...reference,
+		evidenceId: "e2",
+		chunkId: "c2",
+		excerpts: [{ citationId: "cite_e2", start: 0, end: referenceBody.length }],
+	};
 	const sides = [
 		{
 			conclusion: "配队通过。",
 			conditions: reference.conditions,
-			evidenceIds: ["e1"],
+			citationIds: ["cite_e1"],
 		},
 		{
 			conclusion: "不采用该配队。",
 			conditions: reference.conditions,
-			evidenceIds: ["e2"],
+			citationIds: ["cite_e2"],
 		},
 	];
 	const input = draft([], [{ kind: "conflict", sides }]);
@@ -832,6 +864,8 @@ test("同范围冲突要分别引用双方，不用同一段原文冒充两个�
 		{
 			status: "failed",
 			code: "INVALID_CITATION",
+			validationDetail: "citation:conflict_shared_chunk",
+			validationPath: "$.gaps[0].sides[1].citationIds[0]",
 		},
 	);
 });

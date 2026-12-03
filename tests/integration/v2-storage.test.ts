@@ -897,6 +897,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		let requests = 0;
 		let scripted: ((request: number, result: unknown) => object) | undefined;
 		let scriptError: unknown;
+		let beforeModel: ((n: number) => Promise<void>) | undefined;
 		let observeScope: ((scope: FrozenQueryScope) => void) | undefined;
 		let modelToolNames: string[] = [];
 		let modelToolResult: unknown;
@@ -966,6 +967,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 				if (requests > 1) assert.equal(last.call_id, `call_${requests - 1}`);
 				if (scripted) {
 					try {
+						await beforeModel?.(requests);
 						if (observeScope) {
 							const prefix = "会话中已确认的条件（数据）：";
 							const facts = payload.input
@@ -1042,7 +1044,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 													recommendations: [
 														{
 															team: sampleTeam,
-															evidenceIds: [content.evidenceId],
+															citationIds: [content.excerpts[0]?.citationId],
 														},
 													],
 													gaps: [],
@@ -1179,6 +1181,81 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 					);
 				} finally {
 					sourcePolicyForCli = undefined;
+				}
+			},
+		);
+		await t.test(
+			"撤销 BWIKI 许可即时生效：提示前和首个出站前都不能补查",
+			async () => {
+				const policyPath = join(temp, "revoked_source_policy.json");
+				let outbound = 0;
+				sourcePolicyForCli = policyPath;
+				mockBwiki = async () => {
+					outbound++;
+					assert.fail("许可撤销后不得请求 BWIKI");
+				};
+				try {
+					for (const revokeAt of [1, 2]) {
+						await writeFile(policyPath, JSON.stringify([permit]), {
+							mode: 0o600,
+						});
+						beforeModel = async (n) => {
+							if (n === revokeAt) await writeFile(policyPath, "[]", "utf8");
+						};
+						scripted = (n, result) => {
+							const item = result as
+								| { status?: string; nextTool?: string }
+								| undefined;
+							const tool = (name: string, args: object) => ({
+								type: "function_call",
+								id: `fc_${n}`,
+								call_id: `call_${n}`,
+								name,
+								arguments: JSON.stringify(args),
+							});
+							if (n === 1) {
+								assert.ok(modelToolNames.includes("search_web_guides"));
+								return tool("search_guides", { query: "钟离 配队" });
+							}
+							if (n === 2) {
+								assert.equal(item?.status, "miss");
+								assert.equal(
+									item?.nextTool,
+									revokeAt === 2 ? "search_web_guides" : undefined,
+								);
+								if (revokeAt === 2) return tool("search_web_guides", {});
+							} else {
+								assert.equal(n, 3);
+								assert.equal(item?.status, "source_restricted");
+							}
+							return {
+								type: "message",
+								id: `msg_${n}`,
+								role: "assistant",
+								content: [
+									{
+										type: "output_text",
+										text: JSON.stringify({
+											recommendations: [],
+											gaps: [
+												{ kind: "insufficient_evidence", text: "资料不足" },
+											],
+										}),
+									},
+								],
+							};
+						};
+						const output = await runQuestion("991.1");
+						assert.match(output, /资料不足：/u);
+						assert.doesNotMatch(output, /TOOL_FAILED|BUDGET_EXHAUSTED/u);
+						assert.equal(requests, revokeAt === 1 ? 2 : 3);
+						assert.equal(outbound, 0);
+					}
+				} finally {
+					beforeModel = undefined;
+					scripted = undefined;
+					sourcePolicyForCli = undefined;
+					mockBwiki = undefined;
 				}
 			},
 		);
@@ -1645,8 +1722,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 		};
 		type Readback = {
 			status: string;
-			evidenceId: string;
-			excerpts: { excerptId: string; text: string }[];
+			excerpts: { citationId: string; text: string }[];
 			sourceUrl: string;
 			documentVersionId: string;
 			conditions: string[];
@@ -1690,6 +1766,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 					assert.equal(read.documentVersionId, expected.versionId);
 					assert.equal(read.sourceUrl, expected.sourceUrl);
 					assert.ok(!Object.hasOwn(read, "body"));
+					assert.ok(!Object.hasOwn(read, "evidenceId"));
 					assert.equal(
 						read.excerpts.map(({ text }) => text).join("\n"),
 						expected.body.split("\n").slice(1).join("\n"),
@@ -1716,12 +1793,12 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 				equipmentIds: readonly string[];
 			}[] = sampleTeam,
 		) => {
-			assert.ok(read);
+			assert.ok(read?.excerpts[0]);
 			return {
 				recommendations: [
 					{
 						team,
-						evidenceIds: [read.evidenceId],
+						citationIds: [read.excerpts[0].citationId],
 					},
 				],
 				gaps: [],
@@ -1803,7 +1880,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 						assert.equal(s.scopeId, scopeId);
 					};
 					scripted = forGuides([doc], (reads) => {
-						const id = reads[0]?.evidenceId;
+						const id = reads[0]?.excerpts[0]?.citationId;
 						assert.ok(id && !seen.has(id));
 						seen.add(id);
 						return recommendations(
@@ -1941,7 +2018,7 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 										{
 											kind: "teammate",
 											text: summary,
-											excerptId: chosen.excerptId,
+											citationIds: [chosen.citationId],
 										},
 									],
 								}),
@@ -2266,13 +2343,13 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 					versionId: await importFor(gameVersion, second, [prerequisite]),
 				},
 			];
-			let staleEvidence: string | undefined;
+			let staleCitation: string | undefined;
 			const opposing = (reads: readonly Readback[], useStale: boolean) => {
 				assert.equal(reads.length, 2);
-				if (!useStale) staleEvidence = reads[1]?.evidenceId;
+				if (!useStale) staleCitation = reads[1]?.excerpts[0]?.citationId;
 				else {
-					assert.ok(staleEvidence);
-					assert.notEqual(reads[1]?.evidenceId, staleEvidence);
+					assert.ok(staleCitation);
+					assert.notEqual(reads[1]?.excerpts[0]?.citationId, staleCitation);
 				}
 				return {
 					recommendations: [],
@@ -2286,8 +2363,10 @@ test(`隔离 Compose：真实迁移、CLI 导入与发布、混合检索及回�
 								return {
 									conclusion: excerpt.text,
 									conditions: read.conditions,
-									evidenceIds: [
-										useStale && index === 1 ? staleEvidence : read.evidenceId,
+									citationIds: [
+										useStale && index === 1
+											? staleCitation
+											: excerpt.citationId,
 									],
 								};
 							}),

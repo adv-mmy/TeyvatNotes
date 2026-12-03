@@ -44,9 +44,11 @@ function decode(raw: string): DerivedContext | undefined {
 	return { confirmed: value.confirmed, ...(latest ? { latest } : {}) };
 }
 
-/** 每个 CLI 串行使用一个惰性连接；一次操作只有一个含建连在内的截止时间。 */
+/** 读写分开连接；后台写不在读取连接上排队，也不积压待写快照。 */
 export class RedisContextCache implements ContextCache {
-	private readonly client;
+	private readonly reader;
+	private readonly writer;
+	private writing: Promise<unknown> | undefined;
 	constructor(
 		private readonly config: {
 			url: string;
@@ -54,14 +56,23 @@ export class RedisContextCache implements ContextCache {
 			ttlSeconds: number;
 		},
 	) {
-		this.client = createClient({
-			url: config.url,
+		this.reader = this.createConnection();
+		this.writer = this.createConnection();
+	}
+	private createConnection() {
+		const client = createClient({
+			url: this.config.url,
 			disableOfflineQueue: true,
-			socket: { connectTimeout: config.timeoutMs, reconnectStrategy: false },
+			socket: {
+				connectTimeout: this.config.timeoutMs,
+				reconnectStrategy: false,
+			},
 		});
-		this.client.on("error", () => {}); // 缓存故障只走本地回退，不输出服务端错误正文。
+		client.on("error", () => {}); // 缓存故障只走本地回退，不输出服务端错误正文。
+		return client;
 	}
 	private async operation<T>(
+		client: RedisContextCache["reader"],
 		signal: AbortSignal,
 		work: (s: AbortSignal) => Promise<T>,
 	) {
@@ -71,12 +82,12 @@ export class RedisContextCache implements ContextCache {
 		]);
 		try {
 			return await untilAborted(async () => {
-				if (!this.client.isReady) await this.client.connect();
+				if (!client.isReady) await client.connect();
 				bounded.throwIfAborted();
 				return work(bounded);
 			}, bounded);
 		} catch {
-			this.close();
+			if (client.isOpen) client.destroy();
 			signal.throwIfAborted();
 			return undefined;
 		}
@@ -85,8 +96,8 @@ export class RedisContextCache implements ContextCache {
 		position: ContextPosition,
 		signal: AbortSignal,
 	): ReturnType<ContextCache["read"]> {
-		const raw = await this.operation(signal, (s) =>
-			this.client.withAbortSignal(s).get(key(position)),
+		const raw = await this.operation(this.reader, signal, (s) =>
+			this.reader.withAbortSignal(s).get(key(position)),
 		);
 		if (raw === undefined) return { kind: "unavailable" };
 		if (raw !== null) {
@@ -102,15 +113,24 @@ export class RedisContextCache implements ContextCache {
 		value: DerivedContext,
 		signal: AbortSignal,
 	) {
+		if (this.writing) return;
 		const raw = JSON.stringify(value);
 		if (Buffer.byteLength(raw) > maxBytes) return;
-		await this.operation(signal, (s) =>
-			this.client
+		this.writing = this.operation(this.writer, signal, (s) =>
+			this.writer
 				.withAbortSignal(s)
 				.set(key(position), raw, { EX: this.config.ttlSeconds }),
 		);
+		try {
+			await this.writing;
+		} finally {
+			this.writing = undefined;
+		}
 	}
-	close() {
-		if (this.client.isOpen) this.client.destroy();
+	async close() {
+		// 只有 CLI 退出时才等待已经发起的限时写，交互路径无需等待。
+		await this.writing?.catch(() => {});
+		for (const client of [this.reader, this.writer])
+			if (client.isOpen) client.destroy();
 	}
 }

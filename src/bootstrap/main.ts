@@ -16,6 +16,7 @@ import { parseWebGuide } from "../adapters/web/metadata-parser.js";
 import { Clarification } from "../application/clarification.js";
 import {
 	createGuideTools,
+	type LoadSupplement,
 	registeredTurnTools,
 	type SupplementConfiguration,
 	type TurnTool,
@@ -84,6 +85,7 @@ export async function startCli(
 		sessionManager: (turnId) => store.managerFor(turnId),
 	};
 	let pool: pg.Pool | undefined;
+	let loadSupplement: LoadSupplement | undefined;
 	let cache: RedisContextCache | undefined;
 	let availability: QuestionAvailability = {
 		kind: "unavailable",
@@ -118,17 +120,20 @@ export async function startCli(
 					data.config,
 				);
 				const source = new BwikiSource();
-				const webConfig = await readWebConfig(env).catch(
-					() => "WEB_SOURCE_UNAVAILABLE" as const,
-				);
-				const permits =
-					typeof webConfig === "object"
-						? webConfig.permits.filter((permit) => source.canFetch(permit))
-						: [];
-				let supplement: SupplementConfiguration | undefined;
-				if (webConfig === "WEB_SOURCE_UNAVAILABLE") supplement = webConfig;
-				else if (permits.length)
-					supplement = webSupplement({
+				loadSupplement = async (signal) => {
+					const webConfig = await readWebConfig(env, signal).catch(() => {
+						signal.throwIfAborted();
+						return "WEB_SOURCE_UNAVAILABLE" as const;
+					});
+					const permits =
+						typeof webConfig === "object"
+							? webConfig.permits.filter((permit) => source.canFetch(permit))
+							: [];
+					if (!permits.length)
+						return webConfig === "WEB_SOURCE_UNAVAILABLE"
+							? webConfig
+							: undefined;
+					return webSupplement({
 						source,
 						permits,
 						terms: terminology,
@@ -136,12 +141,12 @@ export async function startCli(
 						ingest,
 						archive: (page, s) => data.repository.archiveIncomplete(page, s),
 					});
+				};
 				questions = {
 					runtime,
 					data,
 					terminology,
 					mode: "guide",
-					...(supplement ? { supplement } : {}),
 				};
 			}
 		}
@@ -159,17 +164,32 @@ export async function startCli(
 				questions.mode === "guide"
 					? (questions.terminology ?? (await readTerminology()))
 					: undefined;
+			const refresh = loadSupplement;
+			const toolEnvironment =
+				"data" in questions
+					? (() => {
+							const retrieval = new GuideRetrieval(
+								questions.data,
+								questions.retrievalLimits,
+							);
+							return refresh
+								? async (
+										turn: Parameters<ReturnType<typeof createGuideTools>>[0],
+									) =>
+										createGuideTools(
+											retrieval,
+											await refresh(turn.budget.signal),
+											refresh,
+										)(turn)
+								: createGuideTools(retrieval, questions.supplement);
+						})()
+					: registeredTurnTools(questions.tools);
 			availability = {
 				kind: "ready",
 				turn: new RunTurn(
 					questions.runtime,
 					config.limits,
-					"data" in questions
-						? createGuideTools(
-								new GuideRetrieval(questions.data, questions.retrievalLimits),
-								questions.supplement,
-							)
-						: registeredTurnTools(questions.tools),
+					toolEnvironment,
 					(info) => {
 						if (env.TEYVAT_DIAGNOSTICS === "1")
 							process.stderr.write(`${JSON.stringify(info)}\n`);
@@ -196,7 +216,7 @@ export async function startCli(
 	try {
 		await runCli(store, availability, io.input, io.output);
 	} finally {
-		cache?.close();
+		await cache?.close();
 		await pool?.end();
 	}
 }

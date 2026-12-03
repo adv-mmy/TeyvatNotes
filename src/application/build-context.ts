@@ -149,8 +149,6 @@ export class BuildContext {
 			if (!projection && this.cacheAvailable) {
 				this.cachePath = "miss";
 				projection = localProjection(history);
-				await this.cache.write(key, projection, signal).catch(() => {});
-				signal.throwIfAborted();
 			}
 		}
 		return {
@@ -165,14 +163,16 @@ export class BuildContext {
 	async warmAfterCommit(snapshot: () => SessionHistory) {
 		if (!this.cache || !this.cacheAvailable || this.budget.signal.aborted)
 			return;
-		const history = snapshot();
-		await this.cache
-			.write(
+		try {
+			const history = snapshot();
+			await this.cache.write(
 				position(history, this.rules),
 				localProjection(history),
 				this.budget.signal,
-			)
-			.catch(() => {});
+			);
+		} catch {
+			// 缓存预热是尽力而为，不能改变已提交结果。
+		}
 	}
 
 	history(

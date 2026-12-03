@@ -310,7 +310,7 @@ function guideExcerpts(body: string, nextId: () => string) {
 					joinPrevious && cursor === 0 ? excerpts.at(-1) : undefined;
 				if (previous && fits(previous.start, next))
 					excerpts[excerpts.length - 1] = { ...previous, end: next };
-				else excerpts.push({ excerptId: nextId(), start: offset, end: next });
+				else excerpts.push({ citationId: nextId(), start: offset, end: next });
 			}
 			offset = next;
 			cursor = end;
@@ -338,8 +338,8 @@ function guideExcerpts(body: string, nextId: () => string) {
 	}
 	append(paragraph, body.length);
 	const encode = (spans: readonly GuideExcerpt[]) =>
-		spans.map(({ excerptId, start, end }) => ({
-			excerptId,
+		spans.map(({ citationId, start, end }) => ({
+			citationId,
 			text: body.slice(start, end),
 		}));
 	const wireBytes = (value: JsonValue) =>
@@ -365,10 +365,14 @@ function guideExcerpts(body: string, nextId: () => string) {
 }
 
 export type SupplementConfiguration = WebSupplement | "WEB_SOURCE_UNAVAILABLE";
+export type LoadSupplement = (
+	signal: AbortSignal,
+) => Promise<SupplementConfiguration | undefined>;
 
 export function createGuideTools(
 	retrieval: GuideRetrieval,
 	configured?: SupplementConfiguration,
+	refresh?: LoadSupplement,
 ): TurnToolEnvironmentFactory {
 	const supplement = typeof configured === "function" ? configured : undefined;
 	return (context) => {
@@ -381,6 +385,7 @@ export function createGuideTools(
 		).toString("base64url");
 		let excerptSequence = 0;
 		let webSpent = false;
+		let webOffered = false;
 		let recheck: string | undefined;
 		let lastMiss: string | undefined;
 		let versionLayer: string | null | undefined;
@@ -393,6 +398,7 @@ export function createGuideTools(
 				authorize(call, previous, batch) {
 					if (
 						webSpent ||
+						!webOffered ||
 						scope.versionScope.kind === "unknown_reference" ||
 						candidates.size ||
 						[...batch.calls, ...batch.rejected].some(
@@ -413,10 +419,14 @@ export function createGuideTools(
 					return true;
 				},
 				async execute(_call, signal) {
-					if (!supplement) throw new TurnToolError("TOOL_FAILED");
+					const current = refresh ? await refresh(signal) : supplement;
+					signal.throwIfAborted();
+					if (current === "WEB_SOURCE_UNAVAILABLE")
+						throw new TurnToolError(current);
+					if (!current) return { content: { status: "source_restricted" } };
 					if (!context.budget.canFinishSupplement)
 						throw new TurnToolError("BUDGET_EXHAUSTED");
-					const status = await supplement(scope, context.budget, signal);
+					const status = await current(scope, context.budget, signal);
 					if (status === "indexed") {
 						// 重检是必经步骤，预算已尽时也不再花一次模型请求来提出重检。
 						if (!context.budget.hasToolCapacity)
@@ -465,7 +475,7 @@ export function createGuideTools(
 					}
 					versionLayer = result.candidates[0]?.versionLayer;
 					const summaries = result.candidates.map((candidate) => {
-						const candidateId = randomUUID();
+						const candidateId = `cand_${randomUUID()}`;
 						candidates.set(candidateId, candidate);
 						return {
 							candidateId,
@@ -480,7 +490,7 @@ export function createGuideTools(
 			{
 				definition: schemaOf(
 					"read_guide",
-					"读取上一批已回送候选的完整正文；按用途使用返回的 evidenceId 或 excerpts 中的 excerptId。",
+					"用上一批返回的 cand_ 候选编号回读完整正文；答复只引用 excerpts 中的 cite_ 片段编号。",
 					"candidateId",
 				),
 				denyCode: "CANDIDATE_NOT_AUTHORIZED",
@@ -511,7 +521,8 @@ export function createGuideTools(
 					const evidenceId = randomUUID();
 					const { excerpts, payload } = guideExcerpts(
 						body,
-						() => `x${excerptNamespace}.${(++excerptSequence).toString(36)}`,
+						() =>
+							`cite_${excerptNamespace}.${(++excerptSequence).toString(36)}`,
 					);
 					const citation = {
 						source: chunk.title,
@@ -546,7 +557,6 @@ export function createGuideTools(
 					return {
 						content: {
 							status: "complete",
-							evidenceId,
 							excerpts: payload,
 							sourceUrl: chunk.sourceUrl,
 							documentVersionId: chunk.documentVersionId,
@@ -590,6 +600,7 @@ export function createGuideTools(
 			)?.content;
 			return {
 				evidence,
+				candidateIds: new Set(candidates.keys()),
 				...(versionLayer !== undefined ? { versionLayer } : {}),
 				gap: gap && recheck === undefined,
 				hasUnreadCandidates: candidates.size > 0 && !readAllCandidates,
@@ -623,14 +634,14 @@ export function createGuideTools(
 					batch.calls.some(
 						({ id, name }) => id === result.id && name === "search_guides",
 					);
-				if (!supplement) {
-					if (
-						configured === "WEB_SOURCE_UNAVAILABLE" &&
-						results.some(isLocalMiss)
-					)
-						throw new TurnToolError(configured);
-					return results;
-				}
+				if (!results.some(isLocalMiss)) return results;
+				const current = refresh ? await refresh(batch.signal) : configured;
+				batch.signal.throwIfAborted();
+				if (current === "WEB_SOURCE_UNAVAILABLE")
+					throw new TurnToolError(current);
+				// 本轮未声明此工具时，即使许可刚被授予也在下一轮生效。
+				if (!current || !supplement) return results;
+				webOffered = true;
 				// 给模型提示但不提前授权；批次中一旦命中，连未命中项也不提示补查。
 				return results.map((result) =>
 					result.ok && isObject(result.content) && isLocalMiss(result)
@@ -671,16 +682,16 @@ export function createGuideTools(
 			answerInstructions: [
 				"工具阶段直接发出工具调用，不写答复。结束时只输出一个裸 JSON 对象：首字符是 {，末字符是 }。不要加 Markdown 代码围栏、开场白、结语或额外字段。",
 				"顶层必须有 recommendations 和 gaps 两个数组，可附 observations 数组。能根据证据回答时先给 observations；可附完整队伍建议，gaps 填 []。两种建议都没有时，gaps 必须恰好一项。不要同时填写建议和缺口。",
-				"先检索再在下一批完整回读。摘要不是证据。所有 evidenceIds 都是非空字符串数组，使用 read_guide 返回的真实 evidenceId，不填候选 ID、链接或示例占位符。",
+				"先检索再在下一批完整回读。cand_ 开头的 candidateId 只用于调用 read_guide，不可引用；答复的 citationIds 都是非空字符串数组，只填本轮 read_guide 的 excerpts 中真实的 cite_ 编号。摘要、候选、链接和示例占位符都不是引用。",
 				"先单独调用 search_guides。它若返回 miss 且 nextTool 是 search_web_guides，普通配队问题默认在下一批单独调用 search_web_guides，参数固定 {}，不要加字段，也不需要用户明确提出联网。没有这一提示、已命中或回读失败时不要联网。indexed 后使用 search_guides 重检，然后回读。版本未知不意味着适用当前或指定版本，时效提示由应用添加。",
-				"每项建议只能包含 team 和 evidenceIds。team 恰有四个不同角色且包含目标角色；每个槽位只写 characterId 和 equipmentIds，后者是实际选用的装备名数组，不选装备时必须填 []。一槽至多一把武器；不能把备选写在同一槽位。角色和装备使用标准名称。证据前提由应用提取，不重复写入 JSON。",
-				"用 observations 提炼可确认的队友选择、位置分工或限制。text 用自己的话直接回答建议及理由，不要只复述摘录，不要写链接、完整名单或声称用户已经持有／当前可用。每条只选 read_guide 返回的 excerpts 中支持该条的 excerptId，不填 evidenceId、摘录或链接，也不自行编造编号。只给思路也是完整答复。",
+				"每项建议只能包含 team 和 citationIds；一队可引用多个支持其搭配的原文片段。team 恰有四个不同角色且包含目标角色；每个槽位只写 characterId 和 equipmentIds，后者是实际选用的装备名数组，不选装备时必须填 []。一槽至多一把武器；不能把备选写在同一槽位。角色和装备使用标准名称。证据前提由应用提取，不重复写入 JSON。",
+				"用 observations 提炼可确认的队友选择、位置分工或限制。text 用自己的话直接回答建议及理由，不要只复述摘录，不要写链接、完整名单或声称用户已经持有／当前可用。每条用 citationIds 选取一个或多个支持该条的原文片段，不填摘录或链接，也不自行编造编号。只给思路也是完整答复。",
 				"四人队是可选建议，可综合本轮回读，不必寻找或证实原文有同一队，不要把模型组合说成原文推荐。明确缺少或排除的方案只作参考；已知和未知前提由应用标注。没有可引用资料才用 insufficient_evidence。",
 				"以下示例只用于说明形状，例文与占位符不能照抄进实际答复。",
-				'有建议：{"recommendations":[{"team":[{"characterId":"<目标角色>","equipmentIds":[]},{"characterId":"<队友一>","equipmentIds":[]},{"characterId":"<队友二>","equipmentIds":[]},{"characterId":"<队友三>","equipmentIds":[]}],"evidenceIds":["<本轮证据ID>"]}],"gaps":[]}',
+				'有建议：{"recommendations":[{"team":[{"characterId":"<目标角色>","equipmentIds":[]},{"characterId":"<队友一>","equipmentIds":[]},{"characterId":"<队友二>","equipmentIds":[]},{"characterId":"<队友三>","equipmentIds":[]}],"citationIds":["<原文片段编号一>","<原文片段编号二>"]}],"gaps":[]}',
 				'资料不足：{"recommendations":[],"gaps":[{"kind":"insufficient_evidence","text":"无法取得适用的完整证据"}]}',
-				'只有思路：{"observations":[{"kind":"teammate","text":"<根据原文用自然语言说明队友选择和原因>","excerptId":"<本轮回读返回的原文片段编号>"}],"recommendations":[],"gaps":[]}。也可以在同一个回答里同时填写 observations 和 recommendations。observations 每项 kind 只能是 teammate、role 或 restriction。',
-				'回读后仍有冲突：{"recommendations":[],"gaps":[{"kind":"conflict","sides":[{"conclusion":"观点一","conditions":[],"evidenceIds":["<本轮甲方证据ID>"]},{"conclusion":"观点二","conditions":[],"evidenceIds":["<本轮乙方证据ID>"]}]}]}',
+				'只有思路：{"observations":[{"kind":"teammate","text":"<根据原文用自然语言说明队友选择和原因>","citationIds":["<原文片段编号>"]}],"recommendations":[],"gaps":[]}。也可以在同一个回答里同时填写 observations 和 recommendations。observations 每项 kind 只能是 teammate、role 或 restriction。',
+				'回读后仍有冲突：{"recommendations":[],"gaps":[{"kind":"conflict","sides":[{"conclusion":"观点一","conditions":[],"citationIds":["<支持观点一的原文片段编号>"]},{"conclusion":"观点二","conditions":[],"citationIds":["<支持观点二的原文片段编号>"]}]}]}',
 			].join("\n"),
 			close() {
 				env.close();

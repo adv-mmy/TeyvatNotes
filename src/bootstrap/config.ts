@@ -61,13 +61,17 @@ export function readCacheConfig(env: NodeJS.ProcessEnv) {
 	};
 }
 
-export async function readWebConfig(env: NodeJS.ProcessEnv) {
+export async function readWebConfig(
+	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
+) {
 	const specifiedPath = env.TEYVAT_SOURCE_POLICY_FILE;
 	const path = specifiedPath ?? "/run/secrets/source_policy.json";
 	let permits: unknown;
 	try {
-		permits = JSON.parse(await readFile(path, "utf8"));
+		permits = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
 	} catch (error) {
+		signal?.throwIfAborted();
 		if (
 			specifiedPath === undefined &&
 			(error as NodeJS.ErrnoException).code === "ENOENT"
