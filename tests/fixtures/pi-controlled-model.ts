@@ -37,7 +37,7 @@ const inheritanceScopes = new Map<number, string>();
 function controlledResponse(
 	model: Model<Api>,
 	content: AssistantMessage["content"],
-	reportedTokens = 0,
+	reportedTokens = scenario.startsWith("guides-") ? 32 : 0,
 ) {
 	const stream = createAssistantMessageEventStream();
 	const reason = content.some((block) => block.type === "toolCall")
@@ -340,8 +340,8 @@ const runGuideModel: StreamFn = (model, context) => {
 		const prompt = JSON.stringify(
 			context.messages.filter((message) => message.role === "system"),
 		);
-		assert.match(prompt, /顶层必须有 recommendations 和 gaps 两个数组/u);
-		assert.match(prompt, /gaps 填 \[\]/u);
+		assert.match(prompt, /省略的数组按 \[\] 处理，不能填 null/u);
+		assert.match(prompt, /gaps 必须为空或省略/u);
 		assert.match(prompt, /不要同时填写建议和缺口/u);
 		assert.match(prompt, /不要加 Markdown 代码围栏/u);
 	}
@@ -518,6 +518,15 @@ const runGuideModel: StreamFn = (model, context) => {
 	assert.ok(!Object.hasOwn(evidence, "evidenceId"));
 	const citationId = evidence.excerpts[0]?.citationId;
 	assert.match(citationId, /^cite_/u);
+	if (scenario === "guides-omitted-empty-arrays")
+		return answer({
+			recommendations: [
+				{
+					team: team("队友丙").map(({ characterId }) => ({ characterId })),
+					citationIds: [citationId],
+				},
+			],
+		});
 	if (scenario === "guides-candidate-as-citation") return rec([citationId, id]);
 	if (scenario === "guides-condition-unread") return gap();
 	if (scenario === "guides-control-display") {

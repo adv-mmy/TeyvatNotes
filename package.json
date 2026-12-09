@@ -13,7 +13,8 @@
     "check": "biome check src tests",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "npm run build && node --test \"dist/tests/**/*.test.js\""
+    "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
+    "eval:guides": "node -e \"if (process.platform !== 'linux') { console.error('请在 Linux 或 Docker acceptance 镜像中运行评测。'); process.exit(1); }\" && npm run build && node --test --test-reporter=tap --test-name-pattern=AT-09 dist/tests/acceptance/v2-guides.test.js"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.6.0",

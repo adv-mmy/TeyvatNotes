@@ -638,10 +638,6 @@ test("攻略格式错误只报告固定原因和字段路径，合法资料不�
 		["未公开的非 JSON 正文", "json_invalid"],
 		[`\`\`\`json\n${draft([], [gap])}\n\`\`\``, "json_code_fence"],
 		["[]", "root_not_object"],
-		[
-			JSON.stringify({ recommendations: [recommendation] }),
-			"missing_field:$.gaps",
-		],
 		[JSON.stringify({ recommendations: [], gaps: {} }), "invalid_field:$.gaps"],
 		[draft([], []), "status_conflict:both_empty"],
 		[draft([recommendation], [gap]), "status_conflict:both_nonempty"],
@@ -684,6 +680,100 @@ test("攻略格式错误只报告固定原因和字段路径，合法资料不�
 			validationDetail: "missing_field:$.recommendations[0].citationIds",
 		},
 	);
+});
+
+test("可为空的答复数组省略与显式填 [] 等价", () => {
+	const team = recommendation.team.map(({ characterId }) => ({ characterId }));
+	const observation = {
+		kind: "role",
+		text: "队友丁可承担辅助位。",
+		citationIds: ["cite_e1"],
+	};
+	const gap = { kind: "insufficient_evidence", text: "没有适用资料" };
+	for (const { omitted, explicit, view, status } of [
+		{
+			omitted: { recommendations: [{ ...recommendation, team }] },
+			explicit: {
+				recommendations: [recommendation],
+				observations: [],
+				gaps: [],
+			},
+			view: testView(reference),
+			status: "answered",
+		},
+		{
+			omitted: { observations: [observation] },
+			explicit: { recommendations: [], observations: [observation], gaps: [] },
+			view: testView(reference),
+			status: "answered",
+		},
+		{
+			omitted: { gaps: [gap] },
+			explicit: { recommendations: [], observations: [], gaps: [gap] },
+			view: testView(),
+			status: "insufficient_evidence",
+		},
+	]) {
+		const actual = validateGuideAnswer(
+			JSON.stringify(omitted),
+			scope,
+			"t1",
+			view,
+		);
+		assert.equal(actual.status, status);
+		assert.deepEqual(
+			actual,
+			validateGuideAnswer(JSON.stringify(explicit), scope, "t1", view),
+		);
+		if (actual.status === "answered") {
+			assert.match(actual.text, /须持有试验弓/u);
+			assert.equal(actual.citations[0]?.url, reference.citation.url);
+		}
+	}
+});
+
+test("数组省略规则不接受错误类型、空答复或无引用的建议", () => {
+	for (const [input, detail] of [
+		[{}, "status_conflict:both_empty"],
+		[{ recommendations: null }, "invalid_field:$.recommendations"],
+		[{ recommendations: [recommendation], gaps: null }, "invalid_field:$.gaps"],
+		[{ observations: "[]" }, "invalid_field:$.observations"],
+		[
+			{ recommendations: [{ ...recommendation, citationIds: [] }] },
+			"invalid_field:$.recommendations[0].citationIds",
+		],
+		[
+			{ recommendations: [{ team: recommendation.team }] },
+			"missing_field:$.recommendations[0].citationIds",
+		],
+		[
+			{
+				recommendations: [
+					{
+						...recommendation,
+						team: [
+							{ ...recommendation.team[0], equipmentIds: null },
+							...recommendation.team.slice(1),
+						],
+					},
+				],
+			},
+			"invalid_field:$.recommendations[0].team[0].equipmentIds",
+		],
+	] as const)
+		assert.deepEqual(
+			validateGuideAnswer(
+				JSON.stringify(input),
+				scope,
+				"t1",
+				testView(reference),
+			),
+			{
+				status: "failed",
+				code: "INVALID_ANSWER_STRUCTURE",
+				validationDetail: detail,
+			},
+		);
 });
 
 test("伪造、跨轮、错范围、错版本、正文截断都不是引用", () => {
@@ -896,6 +986,41 @@ test("同范围冲突要分别引用双方，不用同一段原文冒充两个�
 		assert.match(result.text, /不能给出唯一结论/u);
 		assert.equal(result.citations.length, 2);
 	}
+	const omitted = sides.map(({ conclusion, citationIds }) => ({
+		conclusion,
+		citationIds,
+	}));
+	const conflict = (items: unknown[]) =>
+		draft([], [{ kind: "conflict", sides: items }]);
+	assert.deepEqual(
+		validateGuideAnswer(
+			conflict(omitted),
+			scope,
+			"t1",
+			testView(reference, second),
+		),
+		conditionFailure("conflict:premise_not_matched_exactly"),
+	);
+	const noPremises = testView(
+		{ ...reference, conditions: [] },
+		{ ...second, conditions: [] },
+	);
+	const defaulted = validateGuideAnswer(
+		conflict(omitted),
+		scope,
+		"t1",
+		noPremises,
+	);
+	assert.equal(defaulted.status, "answered");
+	assert.deepEqual(
+		defaulted,
+		validateGuideAnswer(
+			conflict(sides.map((side) => ({ ...side, conditions: [] }))),
+			scope,
+			"t1",
+			noPremises,
+		),
+	);
 	const paraphrase = sides.map((side) => ({
 		...side,
 		conditions: ["必须拥有试验弓"],

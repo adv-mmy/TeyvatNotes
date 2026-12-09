@@ -7,6 +7,12 @@ import { basename, dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import type {
+	CitationSnapshot,
+	TurnOutcome,
+} from "../../src/application/ports/session.js";
+import { readConfig } from "../../src/bootstrap/config.js";
 
 const linux = { skip: process.platform !== "linux", timeout: 30_000 };
 const fixture = fileURLToPath(
@@ -17,7 +23,8 @@ async function open(t: TestContext, scenario: string) {
 	const parent = await realpath(tmpdir());
 	const root = await mkdtemp(join(parent, "tn-v2-guides-"));
 	const child = spawn(process.execPath, [fixture, scenario], {
-		env: { ...process.env, TEYVAT_SESSION_DIR: root, TEYVAT_DIAGNOSTICS: "1" },
+		// 不继承真实模型、存储、来源或会话配置。
+		env: { TEYVAT_SESSION_DIR: root, TEYVAT_DIAGNOSTICS: "1" },
 	});
 	const closed = once(child, "close");
 	child.stdin.on("error", () => {});
@@ -78,8 +85,354 @@ async function open(t: TestContext, scenario: string) {
 	return {
 		...api,
 		readJournal: () => readFile(join(root, sessionId, "turns.jsonl"), "utf8"),
+		async readPiMessages(turn: EvaluatedTurn) {
+			const pi = turn.pi;
+			if (!pi) return [];
+			assert.equal(basename(pi.file), pi.file);
+			assert.ok(pi.file.endsWith(`_${turn.turnId}.jsonl`));
+			const journal = await readFile(join(root, sessionId, pi.file), "utf8");
+			const committedIds = new Set(pi.entryIds);
+			return jsonLines<{
+				type: string;
+				id: string;
+				message?: ToolResultMessage;
+			}>(journal).flatMap(({ type, id, message }) =>
+				type === "message" &&
+				committedIds.has(id) &&
+				message?.role === "toolResult"
+					? [message]
+					: [],
+			);
+		},
 	};
 }
+
+type EvaluatedTurn = {
+	type: "turn_committed";
+	turnId: string;
+	outcome: TurnOutcome;
+	pi: { file: string; entryIds: string[] } | null;
+};
+
+function jsonLines<T>(data: string): T[] {
+	return data
+		.trim()
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line) as T);
+}
+
+interface EvaluationCase {
+	readonly id: string;
+	readonly scenario: string;
+	readonly question?: string;
+	readonly answerHeading?: string;
+	readonly retrieval: { hits: number; misses: number };
+	readonly reads: { complete: number; incomplete: number };
+	readonly status: TurnOutcome["status"];
+	readonly error?: string;
+	readonly reference?: {
+		readonly location: string;
+		readonly excerpts: readonly string[];
+	};
+}
+
+const evaluationCases: readonly EvaluationCase[] = [
+	{
+		id: "supported_team",
+		scenario: "guides-exact",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 1, incomplete: 0 },
+		status: "answered",
+		reference: {
+			location: "第 2 段",
+			excerpts: ["阵容：角色甲＋队友丙＋队友丁＋队友戊。"],
+		},
+	},
+	{
+		id: "omitted_empty_arrays",
+		scenario: "guides-omitted-empty-arrays",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 1, incomplete: 0 },
+		status: "answered",
+		reference: {
+			location: "第 2 段",
+			excerpts: ["阵容：角色甲＋队友丙＋队友丁＋队友戊。"],
+		},
+	},
+	{
+		id: "supported_multiple_excerpts",
+		scenario: "guides-observations",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 2, incomplete: 0 },
+		status: "answered",
+		reference: {
+			location: "第 8 段",
+			excerpts: ["角色甲的队友备选：队友丙。", "辅助位置参考：队友丁。"],
+		},
+	},
+	{
+		id: "usable_with_confirmed_inventory",
+		scenario: "guides-equipment",
+		question: "小甲 7.1 按库存配队；我有小甲、队友丙、队友丁、队友戊；我有小弓",
+		answerHeading: "可用配队：",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 1, incomplete: 0 },
+		status: "answered",
+		reference: {
+			location: "第 2 段",
+			excerpts: ["阵容：角色甲＋队友丙＋队友丁＋队友戊；为队友丙装备试验弓。"],
+		},
+	},
+	{
+		id: "missing_target_clarified",
+		scenario: "guides-exact",
+		question: "怎么配队",
+		retrieval: { hits: 0, misses: 0 },
+		reads: { complete: 0, incomplete: 0 },
+		status: "needs_clarification",
+	},
+	{
+		id: "confirmed_miss",
+		scenario: "guides-miss",
+		retrieval: { hits: 0, misses: 1 },
+		reads: { complete: 0, incomplete: 0 },
+		status: "insufficient_evidence",
+	},
+	{
+		id: "incomplete_read",
+		scenario: "guides-truncated",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 0, incomplete: 1 },
+		status: "insufficient_evidence",
+	},
+	{
+		id: "candidate_rejected",
+		scenario: "guides-candidate-as-citation",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 1, incomplete: 0 },
+		status: "failed",
+		error: "INVALID_CITATION",
+	},
+	{
+		id: "forged_excerpt_rejected",
+		scenario: "guides-observation-forged",
+		retrieval: { hits: 1, misses: 0 },
+		reads: { complete: 2, incomplete: 0 },
+		status: "failed",
+		error: "INVALID_CITATION",
+	},
+	{
+		id: "retrieval_dependency_failed",
+		scenario: "guides-fault",
+		retrieval: { hits: 0, misses: 0 },
+		reads: { complete: 0, incomplete: 0 },
+		status: "failed",
+		error: "RETRIEVAL_UNAVAILABLE",
+	},
+];
+
+interface GuideToolPayload {
+	status?: string;
+	sourceUrl?: string;
+	documentVersionId?: string;
+	location?: string;
+	excerpts?: readonly { text: string }[];
+}
+
+function measureGuideTools(messages: readonly ToolResultMessage[]) {
+	const retrieval = { hits: 0, misses: 0 };
+	const reads = { complete: 0, incomplete: 0 };
+	const windows: GuideToolPayload[] = [];
+	for (const { isError, toolName, content } of messages) {
+		if (isError || (toolName !== "search_guides" && toolName !== "read_guide"))
+			continue;
+		const result = content[0];
+		assert.ok(result?.type === "text", "攻略工具应回送 JSON");
+		const payload = JSON.parse(result.text) as GuideToolPayload;
+		if (toolName === "search_guides") {
+			if (payload.status === "hit") retrieval.hits++;
+			else if (payload.status === "miss") retrieval.misses++;
+			else assert.fail("查库回送了未知状态");
+		} else if (payload.status === "complete") {
+			assert.ok(payload.excerpts?.length, "完整窗口必须有可引用片段");
+			reads.complete++;
+			windows.push(payload);
+		} else if (payload.status === "incomplete") reads.incomplete++;
+		else assert.fail("回读回送了未知状态");
+	}
+	return { retrieval, reads, windows };
+}
+
+function measureCitationSupport(
+	citations: readonly CitationSnapshot[],
+	windows: readonly GuideToolPayload[],
+	reference: EvaluationCase["reference"],
+	output: string,
+) {
+	const supported = citations.filter(
+		(citation) =>
+			windows.some(
+				(window) =>
+					window.sourceUrl === citation.url &&
+					window.documentVersionId === citation.documentVersionId &&
+					window.location === citation.location &&
+					window.excerpts?.some(({ text }) => text === citation.excerpt),
+			) &&
+			output.includes(citation.excerpt) &&
+			output.includes(`原文：${citation.url}`),
+	);
+	return {
+		committed: citations.length,
+		supported: supported.length,
+		referenceMatched: reference
+			? reference.excerpts.every((excerpt) =>
+					supported.some(
+						(citation) =>
+							citation.excerpt === excerpt &&
+							citation.location === reference.location &&
+							citation.version === "7.1" &&
+							citation.url === "https://example.test/guide",
+					),
+				)
+			: null,
+	};
+}
+
+async function evaluateQuestion(t: TestContext, item: EvaluationCase) {
+	const cli = await open(t, item.scenario);
+	cli.send(item.question ?? "小甲 7.1 通用配队");
+	await cli.until(
+		/原文：https:\/\/example\.test\/guide|需要补充条件：|资料不足：|[A-Z_]{4,}：/u,
+	);
+	await cli.close();
+	const [diagnostic, ...extra] = cli.diagnostics();
+	const commits = jsonLines<EvaluatedTurn>(await cli.readJournal()).filter(
+		(entry) => entry.type === "turn_committed",
+	);
+	const [turn] = commits;
+	assert.equal(commits.length, 1);
+	assert.ok(turn);
+	assert.ok(diagnostic);
+	assert.equal(extra.length, 0);
+	assert.equal(diagnostic.turnId, turn.turnId);
+	assert.equal(diagnostic.status, turn.outcome.status);
+	const error = turn.outcome.status === "failed" ? turn.outcome.code : null;
+	assert.equal(diagnostic.errorCode ?? null, error);
+	const { retrieval, reads, windows } = measureGuideTools(
+		await cli.readPiMessages(turn),
+	);
+	const citations =
+		"citations" in turn.outcome ? (turn.outcome.citations ?? []) : [];
+	const output = cli.output();
+	const citationSupport = measureCitationSupport(
+		citations,
+		windows,
+		item.reference,
+		output,
+	);
+	const taskCompleted =
+		turn.outcome.status === "answered" &&
+		output.includes(item.answerHeading ?? "参考配队：");
+	const terminal = error
+		? `${error}：`
+		: turn.outcome.status === "needs_clarification"
+			? "需要补充条件："
+			: "资料不足：";
+	const terminalShown =
+		turn.outcome.status === "answered"
+			? taskCompleted && output.includes("引用：")
+			: !/引用：|原文：|参考配队：|可用配队：/u.test(output) &&
+				output.includes(terminal);
+	const { elapsedMs, modelCalls, toolCalls, estimatedTokens, actualTokens } =
+		diagnostic;
+	assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0);
+	if (item.status === "needs_clarification") {
+		assert.deepEqual(
+			[modelCalls, toolCalls, estimatedTokens, actualTokens],
+			[0, 0, 0, 0],
+		);
+	} else {
+		assert.ok(Number.isSafeInteger(modelCalls) && modelCalls > 0);
+		assert.ok(Number.isSafeInteger(toolCalls) && toolCalls > 0);
+		assert.ok(
+			Number.isSafeInteger(estimatedTokens) && estimatedTokens > actualTokens,
+		);
+	}
+	assert.equal(actualTokens, 32 * modelCalls, "区分模拟回报的用量与预算估算");
+	assert.equal(diagnostic.searchCalls, 0);
+	assert.equal(diagnostic.fetchCalls, 0);
+	assert.doesNotMatch(
+		cli.errors(),
+		/隔离攻略|小甲|队友丙|example\.test|teyvatnotes-controlled-only|索引依赖报错原文/u,
+	);
+	const matched =
+		retrieval.hits === item.retrieval.hits &&
+		retrieval.misses === item.retrieval.misses &&
+		reads.complete === item.reads.complete &&
+		reads.incomplete === item.reads.incomplete &&
+		turn.outcome.status === item.status &&
+		error === (item.error ?? null) &&
+		terminalShown &&
+		(item.reference
+			? citationSupport.referenceMatched === true &&
+				citationSupport.supported === citationSupport.committed
+			: citationSupport.committed === 0);
+	return {
+		id: item.id,
+		status: turn.outcome.status,
+		error,
+		retrieval,
+		reads,
+		citationSupport,
+		taskCompleted,
+		matched,
+		elapsedMs,
+		usage: {
+			modelCalls,
+			toolCalls,
+			simulatedReportedTokens: actualTokens,
+			estimatedTokens,
+		},
+	};
+}
+
+test("AT-09 · 固定样本问答评测", { ...linux, timeout: 120_000 }, async (t) => {
+	const results: Awaited<ReturnType<typeof evaluateQuestion>>[] = [];
+	for (const item of evaluationCases) {
+		await t.test(item.id, async (caseTest) => {
+			const result = await evaluateQuestion(caseTest, item);
+			results.push(result);
+			assert.ok(result.matched, "实际查询、回读、引用或答复不符合固定样本预期");
+		});
+	}
+	// 只输出编号、状态和统计量。原文与会话只在本次隔离夹具中用于核对。
+	t.diagnostic(
+		JSON.stringify({
+			suite: "AT-09",
+			mode: "simulated",
+			components: {
+				cli: "real",
+				pi: "real",
+				model: "simulated",
+				storage: "simulated",
+				embedding: "simulated",
+				web: "not_used",
+			},
+			limits: readConfig({}).limits,
+			summary: {
+				cases: evaluationCases.length,
+				measured: results.length,
+				matched: results.filter(({ matched }) => matched).length,
+				answerable: evaluationCases.filter(
+					({ status }) => status === "answered",
+				).length,
+				completed: results.filter(({ taskCompleted }) => taskCompleted).length,
+			},
+			results,
+		}),
+	);
+});
 
 for (const scenario of ["guides-hit", "guides-exact"]) {
 	test(

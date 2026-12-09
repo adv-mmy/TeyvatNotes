@@ -164,6 +164,15 @@ function strings(value: unknown): value is string[] {
 		new Set(value).size === value.length
 	);
 }
+
+/** 只有省略字段才默认空数组；显式 null 或其他类型仍须由各字段校验拒绝。 */
+function optionalArrayField(
+	value: Record<string, unknown>,
+	key: string,
+): unknown {
+	return Object.hasOwn(value, key) ? value[key] : [];
+}
+
 /** 诊断路径与字段名只来自下方固定协议；不回显模型提供的属性名或值。 */
 function fieldShape(
 	value: Record<string, unknown>,
@@ -454,18 +463,19 @@ function validateTeam(
 	for (const [i, slot] of (value as unknown[]).entries()) {
 		const at = `${path}[${i}]`;
 		if (!object(slot)) return { detail: `invalid_field:${at}` };
-		const fields = fieldShape(slot, at, ["characterId", "equipmentIds"]);
+		const fields = fieldShape(slot, at, ["characterId"], ["equipmentIds"]);
 		if (fields) return { detail: fields };
 		const id = text(slot.characterId)
 			? resolveTerm(slot.characterId, terms, ["character"])
 			: undefined;
 		if (!id || characters.has(id))
 			return { detail: `invalid_field:${at}.characterId` };
-		if (!strings(slot.equipmentIds))
+		const equipmentIds = optionalArrayField(slot, "equipmentIds");
+		if (!strings(equipmentIds))
 			return { detail: `invalid_field:${at}.equipmentIds` };
 		const equipment = new Set<string>();
 		let weapons = 0;
-		for (const label of slot.equipmentIds) {
+		for (const label of equipmentIds) {
 			const name = resolveTerm(label, terms, ["weapon", "artifact"]);
 			if (
 				!name ||
@@ -622,22 +632,22 @@ export function validateGuideAnswer(
 	const root = fieldShape(
 		draft,
 		"$",
-		["recommendations", "gaps"],
-		["observations"],
+		[],
+		["recommendations", "observations", "gaps"],
 	);
 	if (root) return structure(root);
-	if (!Array.isArray(draft.recommendations))
+	const recommendations = optionalArrayField(draft, "recommendations");
+	const gaps = optionalArrayField(draft, "gaps");
+	const observations = optionalArrayField(draft, "observations");
+	if (!Array.isArray(recommendations))
 		return structure("invalid_field:$.recommendations");
-	if (!Array.isArray(draft.gaps)) return structure("invalid_field:$.gaps");
-	const observations = Object.hasOwn(draft, "observations")
-		? draft.observations
-		: [];
+	if (!Array.isArray(gaps)) return structure("invalid_field:$.gaps");
 	if (!Array.isArray(observations) || observations.length > 8)
 		return structure("invalid_field:$.observations");
-	const hasAnswer = draft.recommendations.length > 0 || observations.length > 0;
-	if (!hasAnswer && !draft.gaps.length)
+	const hasAnswer = recommendations.length > 0 || observations.length > 0;
+	if (!hasAnswer && !gaps.length)
 		return structure("status_conflict:both_empty");
-	if (hasAnswer && draft.gaps.length)
+	if (hasAnswer && gaps.length)
 		return structure("status_conflict:both_nonempty");
 
 	const resolve = citationResolver(scope, turnId, view);
@@ -646,7 +656,7 @@ export function validateGuideAnswer(
 		if ("error" in notes) return notes.error;
 		const refs = [...notes.refs];
 		const teams: { text: string; usable: boolean }[] = [];
-		for (const [i, item] of (draft.recommendations as unknown[]).entries()) {
+		for (const [i, item] of (recommendations as unknown[]).entries()) {
 			const path = `$.recommendations[${i}]`;
 			if (!object(item)) return structure(`invalid_field:${path}`);
 			const fields = fieldShape(item, path, ["team", "citationIds"]);
@@ -686,9 +696,9 @@ export function validateGuideAnswer(
 			citations: cited(refs),
 		};
 	}
-	if (draft.gaps.length !== 1) return structure("invalid_gap_count");
+	if (gaps.length !== 1) return structure("invalid_gap_count");
 	const gapPath = "$.gaps[0]";
-	const gap = draft.gaps[0];
+	const gap: unknown = gaps[0];
 	if (!object(gap)) return structure(`invalid_field:${gapPath}`);
 	if (!Object.hasOwn(gap, "kind"))
 		return structure(`missing_field:${gapPath}.kind`);
@@ -725,15 +735,17 @@ export function validateGuideAnswer(
 	for (const [i, item] of (gap.sides as unknown[]).entries()) {
 		const path = `${gapPath}.sides[${i}]`;
 		if (!object(item)) return structure(`invalid_field:${path}`);
-		const sideFields = fieldShape(item, path, [
-			"conclusion",
-			"conditions",
-			"citationIds",
-		]);
+		const sideFields = fieldShape(
+			item,
+			path,
+			["conclusion", "citationIds"],
+			["conditions"],
+		);
 		if (sideFields) return structure(sideFields);
 		if (!text(item.conclusion))
 			return structure(`invalid_field:${path}.conclusion`);
-		if (!strings(item.conditions))
+		const conditions = optionalArrayField(item, "conditions");
+		if (!strings(conditions))
 			return structure(`invalid_field:${path}.conditions`);
 		const selected = resolve(
 			item.citationIds,
@@ -744,9 +756,9 @@ export function validateGuideAnswer(
 		if (shared)
 			return invalidCitation(shared.path, "citation:conflict_shared_chunk");
 		const sources = parentWindows(selected);
-		if (!premises(item.conditions, sources))
+		if (!premises(conditions, sources))
 			return condition("conflict:premise_not_matched_exactly");
-		const { conclusion, conditions } = item;
+		const { conclusion } = item;
 		if (
 			sources.some((record) => record.fromWeb) &&
 			(!selected.some(({ citation }) =>
@@ -765,7 +777,7 @@ export function validateGuideAnswer(
 				"citation:conflict_text_not_supported",
 			);
 		for (const source of sources) chunks.add(source.chunkId);
-		output.push(show(item.conclusion, item.conditions, sources));
+		output.push(show(conclusion, conditions, sources));
 		refs.push(...selected);
 	}
 	return {
