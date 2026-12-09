@@ -1,57 +1,108 @@
 # TeyvatNotes · 提瓦特手记
 
-共享原神攻略服务和 Windows 桌面客户端。桌面保存自己的会话，通过 HTTPS 向本机服务提问；PostgreSQL 攻略库和模型都由服务端管理。客户端无需数据库密码、模型密钥或会话 UUID。
+TeyvatNotes 是一个《原神》攻略问答项目，旨在帮助玩家根据游戏版本和自己的角色、装备情况查找合适的配队建议，并核对建议所依据的攻略原文。
 
-## 本机运行
+## 快速启动
 
-需要 Python 3.12+、uv 和 PostgreSQL。先创建一个**专用空数据库**，不要指向旧项目库或测试库。将 [.env.example](.env.example) 复制成未纳入 Git 的 `.guide-server.env`，填写 `GUIDE_DATABASE_URL`、至少 32 字节且固定不变的 `GUIDE_IP_HASH_KEY`，以及服务端的通用 `LLM_*` 模型配置。
+项目以 Docker Compose 在单台主机部署，用户从主机终端进入容器中的 `teyvatnotes` 交互式 CLI。
 
-首次在项目目录完成准备（PowerShell 7）：
+### 前提
 
-```powershell
-uv sync --locked
-uv run --locked --env-file .guide-server.env alembic upgrade head
-.\scripts\create_local_tls.ps1
+- 已安装 Docker 与 `docker compose`（Compose V2）。
+- 本机专用配置目录默认是 `secrets/`。启动攻略库前写入 `postgres_password`；问答还需写入 `model_api_key`，并按下文配置 BWIKI 来源许可。不提交这些文件。若把配置放在仓库外的专用目录，将 `TEYVAT_CONFIG_DIR` 设为该目录。
+- 本地开发还需 Node.js >=24.15.0 <25。
+
+原生 Linux 部署时，CLI 以非 root 的 `node` 用户运行（发布镜像 UID／GID 为 `1000:1000`）。该用户须能进入配置目录、读取所需文件，但无需写权限。若配置归 root 管理，可让目录及配置文件的属组为 `1000`，目录设为 `0750`、文件设为 `0640`；`root:root` 的 `0700` 目录不可用。不要为此开放其他用户的读取权限。可从同一容器核对，不打印密钥：
+
+```bash
+docker compose run --rm --no-deps --entrypoint sh teyvatnotes -ec 'id; test -x /run/secrets; for f in postgres_password model_api_key source_policy.json; do test -r "/run/secrets/$f" || { echo "不可读取：$f"; exit 1; }; done'
 ```
 
-### 启动与停止服务器
+首次使用或更新源码后，在项目目录构建 CLI 镜像：
 
-完成准备后，每次启动运行：
-
-```powershell
-.\scripts\start_local.ps1 -EnvFile .guide-server.env
+```bash
+docker compose build teyvatnotes
 ```
 
-**停止服务器：** 在运行上述命令的终端按 `Ctrl+C`，等待服务退出。再次执行启动命令即可重启；停止攻略服务不会关闭独立运行的 PostgreSQL。
+CLI 启动后可用命令：`/new`（新建会话）、`/open <会话 ID>`、`/history`、`/exit`。空白输入不会启动一轮；`Ctrl+C` 取消当前轮次。
 
-服务只监听 `https://127.0.0.1:8443`。证书不写入系统信任库；只把 `build\local-tls\service-ca.pem` 提供给客户端，**不要分发服务端私钥**。
+### 离线查看历史
 
-本机模式没有每日领取令牌或问答次数上限，但仍限制同时处理的模型请求；模型服务商的限额和计费不变。
+镜像已经构建时，用同一入口输入 `/open <会话 ID>`、`/history`。只看历史不需要配置密钥、启动攻略库或访问网络：
 
-若选择 Docker Compose，先按[本机操作说明](docs/local-guide-service.md)配置容器连接串和数据库密码，再使用以下命令；本机脚本与 Compose 启动方式二选一：
-
-```powershell
-# 后台启动服务与数据库
-docker compose --env-file .guide-server.env up --build -d
-# 停止本项目服务与数据库，保留容器和数据卷
-docker compose --env-file .guide-server.env stop
+```bash
+docker compose run --rm --no-deps teyvatnotes
 ```
 
-## 准备攻略与使用桌面端
+### V2：启动本地攻略问答
 
-先按[资料入库说明](docs/guide-ingestion.md)导入并发布实际攻略。新库是空的，不随安装包提供攻略；匹配不到已发布证据时不调用模型。自动补查接口目前只用于隔离验收，真实米游社来源没有启用。
+```bash
+# 启动核心依赖（后台运行，等待就绪）
+docker compose up -d --wait postgres chromadb ollama
 
-运行 `dist/desktop/TeyvatNotes-Setup.exe`。本机安装包预填服务地址并可携带公开证书；首次有效提问会自动领取匿名访问令牌。聊天历史保存在 `%LOCALAPPDATA%\TeyvatNotes\client\conversations.sqlite3`，断网仍可查看。新版不会读取旧桌面 `.env`，也不自动转换旧会话。
+# 初始化新版攻略库（仅首次或数据库结构升级时显式执行）
+docker compose run --rm -T teyvatnotes db migrate
 
-需要自行打包时，安装 Inno Setup 后执行：
+# 拉取配置中固定的 Embedding 模型
+docker compose exec ollama ollama pull qwen3-embedding:0.6b
 
-```powershell
-uv sync --locked --group desktop-build
-.\scripts\build_desktop.ps1 -CaCertificate .\build\local-tls\service-ca.pem
 ```
 
-已安装的 `client.toml` 和公开证书不会被覆盖。若复用不同证书，在确认新证书来源后由维护者显式更新。不要通过关闭 TLS 验证解决证书问题。
+在本机配置目录的 `source_policy.json` 写入以下 BWIKI 许可。仅在获准范围内使用，页面单独声明的限制优先。
 
-## 迁移与维护
+```json
+[
+  {
+    "origin": "https://wiki.biligame.com",
+    "api": "https://wiki.biligame.com/ys/api.php",
+    "path": "/ys/",
+    "reference": "原神 BWIKI 公开攻略非商业使用，见项目来源约定",
+    "access": "fetch_store_cite"
+  }
+]
+```
 
-独立迁移工具默认只预检。核对备份、源和目标后才加 `--apply`，不会覆盖冲突记录，也不会删除旧库。命令、接口、限额和故障处理见[本机操作与迁移](docs/local-guide-service.md)。
+```bash
+docker compose run --rm teyvatnotes
+```
+
+进入后输入 `/new`，直接用自然语言提问。库内真正未命中时，应用可以补查并保存符合条件的攻略，再重查后回答；本地命中时不会重复联网补查。没有有效许可时不会访问 BWIKI。不需要额外的搜索密钥。
+
+### 维护命令（在 CLI 容器内一次性运行）
+
+同一个 `teyvatnotes` 服务也执行初始化、导入和发布。维护命令不读取回答模型密钥。
+
+```bash
+docker compose run --rm -T teyvatnotes guides import /imports/guide.md        # 导入 Markdown/JSON 攻略，默认待发布
+docker compose run --rm -T teyvatnotes guides import /imports/guide.md --publish  # 导入并直接发布
+docker compose run --rm -T teyvatnotes guides publish <文档版本 ID>          # 发布已导入的文档版本
+```
+
+导入文件需挂载到容器内，或直接在容器内可读取的路径下提供；详见 `compose.yaml` 的 `teyvatnotes` 服务卷与 `main.ts` 的导入逻辑。
+
+### 停止与重建
+
+```bash
+docker compose down
+```
+
+命名卷（`session_data`、`pg_data`、`chroma_data`、`ollama_models`）会保留，会话、攻略原文、向量索引和已下载的 Ollama 模型在容器重建后仍可用。升级前请备份会话和 PostgreSQL 数据；不将删除卷作为升级步骤。
+
+### 本地开发
+
+```bash
+npm install
+npm run build        # TypeScript 编译，输出 dist/
+npm run typecheck    # 类型检查
+npm run check        # Biome 格式与静态检查
+npm run test         # 编译并运行测试
+```
+
+编译后的 CLI 入口为 `dist/src/bootstrap/main.js`（`package.json` `bin.teyvatnotes`）。
+
+### 限制
+
+- 默认不将 PostgreSQL、ChromaDB、Ollama、Redis 等内部服务端口映射到主机，不提供公网入口；容器间通过 Compose 服务名寻址。
+- 凭据只在运行时读取，不写入镜像或仓库。
+- 离线历史不依赖攻略库或模型；问答和导入需要对应服务就绪。
+- 更多部署边界与阶段划分见 `docs/architecture.md#7-docker-compose-部署边界`、`docs/architecture.md#8-分阶段交付`。

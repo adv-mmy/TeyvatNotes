@@ -1,68 +1,110 @@
-name: teyvatnotes-guide
-
-x-database-url: &guide-db ${GUIDE_COMPOSE_DATABASE_URL:?请配置专用攻略库的容器内连接串}
+name: teyvatnotes
 
 services:
+  teyvatnotes:
+    image: ${COMPOSE_PROJECT_NAME:-teyvatnotes}-teyvatnotes
+    build: .
+    stdin_open: true
+    tty: true
+    networks: [backend, model_api]
+    environment:
+      TEYVAT_MODEL_ID: ${TEYVAT_MODEL_ID:-deepseek-flash}
+      TEYVAT_MODEL_BASE_URL: ${TEYVAT_MODEL_BASE_URL:-https://api.deepseek.com}
+      TEYVAT_CURRENT_GAME_VERSION: ${TEYVAT_CURRENT_GAME_VERSION:-}
+      TEYVAT_EMBEDDING_MODEL: ${TEYVAT_EMBEDDING_MODEL:-qwen3-embedding:0.6b}
+      TEYVAT_EMBEDDING_DIMENSIONS: ${TEYVAT_EMBEDDING_DIMENSIONS:-1024}
+      TEYVAT_FETCH_CALLS: ${TEYVAT_FETCH_CALLS:-3}
+      TEYVAT_EVENT_DIAGNOSTICS: ${TEYVAT_EVENT_DIAGNOSTICS:-0}
+      TEYVAT_ENABLED_EXTENSIONS: ${TEYVAT_ENABLED_EXTENSIONS:-}
+      TEYVAT_TURN_MS: ${TEYVAT_TURN_MS:-180000}
+      TEYVAT_MODEL_MS: ${TEYVAT_MODEL_MS:-20000}
+      TEYVAT_TOOL_MS: ${TEYVAT_TOOL_MS:-30000}
+      TEYVAT_WEB_SUPPLEMENT_MS: ${TEYVAT_WEB_SUPPLEMENT_MS:-70000}
+      TEYVAT_SEARCH_MS: ${TEYVAT_SEARCH_MS:-8000}
+      TEYVAT_FETCH_MS: ${TEYVAT_FETCH_MS:-8000}
+      TEYVAT_REDIS_URL: ${TEYVAT_REDIS_URL:-redis://redis:6379}
+      TEYVAT_REDIS_TIMEOUT_MS: ${TEYVAT_REDIS_TIMEOUT_MS:-200}
+      TEYVAT_REDIS_TTL_SECONDS: ${TEYVAT_REDIS_TTL_SECONDS:-86400}
+    volumes:
+      - session_data:/data/sessions
+      # 挂载目录而非单个文件；缺失某项配置时 CLI 仍可查看本地历史。
+      - "${TEYVAT_CONFIG_DIR:-./secrets}:/run/secrets:ro"
+      - ${TEYVAT_IMPORTS_DIR:-imports}:/imports:ro
+
   postgres:
-    image: postgres:17-bookworm
+    image: postgres:17-bookworm@sha256:639ab7ceb90e13123085b741fb31ef493fba25463002f6da665352e7b534b652
+    profiles: [v2, v3]
+    networks: [backend]
     environment:
       POSTGRES_DB: teyvatnotes
-      POSTGRES_USER: guide
-      POSTGRES_PASSWORD: ${GUIDE_POSTGRES_PASSWORD:?请配置攻略库密码}
+      POSTGRES_USER: teyvatnotes
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
     volumes:
-      - guide-postgres-data:/var/lib/postgresql/data
+      - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "guide", "-d", "teyvatnotes"]
-      interval: 5s
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "teyvatnotes", "-d", "teyvatnotes"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  chromadb:
+    image: chromadb/chroma:1.5.5@sha256:0771874eaffc80fb4a66ba4de41a8fadf0447240b08d92353450e26ee43c9355
+    profiles: [v2, v3]
+    networks: [backend]
+    volumes:
+      - chroma_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8000;
+          printf 'GET /api/v2/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+          read -r status <&3;
+          [[ "$$status" == HTTP/*" 200 "* ]]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  ollama:
+    image: ollama/ollama:0.13.5@sha256:2c9595c555fd70a28363489ac03bd5bf9e7c5bdf2890373c3a830ffd7252ce6d
+    profiles: [v2, v3]
+    networks: [backend, model_download]
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 4s
       timeout: 3s
-      retries: 10
-    restart: unless-stopped
+      retries: 20
 
-  migrate:
-    build: .
-    command: ["alembic", "upgrade", "head"]
-    environment:
-      GUIDE_DATABASE_URL: *guide-db
-    depends_on:
-      postgres:
-        condition: service_healthy
-    read_only: true
-    tmpfs: [/tmp]
-    restart: "no"
-
-  api:
-    build: .
-    command: ["uvicorn", "api_main:app", "--host", "0.0.0.0", "--port", "8443", "--ssl-certfile", "/tls/service-ca.pem", "--ssl-keyfile", "/tls/service-key.pem", "--no-proxy-headers", "--no-access-log", "--timeout-graceful-shutdown", "10"]
-    environment:
-      GUIDE_DEPLOYMENT_MODE: local
-      GUIDE_DATABASE_URL: *guide-db
-      GUIDE_IP_HASH_KEY: ${GUIDE_IP_HASH_KEY:?请配置至少 32 字节的固定 IP 散列密钥}
-      GUIDE_ANSWER_MAX_OUTPUT_TOKENS: ${GUIDE_ANSWER_MAX_OUTPUT_TOKENS-8192}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_MODEL: ${LLM_MODEL:-}
-      LLM_API_STYLE: ${LLM_API_STYLE:-responses}
-      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
-      LLM_STRUCTURED_OUTPUTS: ${LLM_STRUCTURED_OUTPUTS:-false}
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    ports:
-      - "127.0.0.1:${GUIDE_PORT:-8443}:8443"
-    volumes:
-      - "${GUIDE_TLS_DIR:-./build/local-tls}:/tls:ro"
-      - guide-server-state:/var/lib/teyvatnotes
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    profiles: [v3]
+    networks: [backend]
+    tmpfs: [/data]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import ssl, urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/health/ready', context=ssl.create_default_context(cafile='/tls/service-ca.pem'), timeout=3).read()"]
-      interval: 10s
-      timeout: 4s
-      retries: 5
-    init: true
-    read_only: true
-    tmpfs: [/tmp]
-    restart: unless-stopped
-    stop_grace_period: 20s
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
 
 volumes:
-  guide-postgres-data:
-  guide-server-state:
+  imports:
+  session_data:
+  pg_data:
+  chroma_data:
+  ollama_models:
+
+networks:
+  backend:
+    internal: true
+  model_download:
+  model_api:
+
+secrets:
+  postgres_password:
+    file: "${TEYVAT_CONFIG_DIR:-./secrets}/postgres_password"
